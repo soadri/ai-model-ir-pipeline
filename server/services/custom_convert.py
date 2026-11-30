@@ -36,6 +36,11 @@ _NPU_REF = {
     "rngd.broadcast": {"max_diff": None, "rel_err_pct": 0.0, "source": "데이터 확장 (계산 없음)"},
 }
 
+# NPU 커널로 검증하지 않은 연산에 함께 표시하는 설명 (검증 근거 표의 「NPU 미검증」 옆)
+_NPU_UNVERIFIED_NOTE = {
+    "rngd.transpose": "전치 변환 규칙(축 순서)은 Release마다 데이터 배치 점검(layout_check)으로 확인",
+}
+
 
 class InputError(Exception):
     """사용자 입력 코드의 문제 — 메시지를 그대로 화면에 보여줍니다."""
@@ -132,7 +137,8 @@ def _npu_refs(report: dict) -> tuple[list[dict], bool]:
             refs.append({"op": op, "count": count, "max_diff": ref["max_diff"],
                          "rel_err_pct": ref.get("rel_err_pct"), "source": ref["source"], "verified": True})
         else:
-            refs.append({"op": op, "count": count, "max_diff": -1, "source": "미검증", "verified": False})
+            refs.append({"op": op, "count": count, "max_diff": -1,
+                         "source": _NPU_UNVERIFIED_NOTE.get(op, "미검증"), "verified": False})
             all_verified = False
     return refs, all_verified
 
