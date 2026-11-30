@@ -45,7 +45,7 @@ export function normalizePreset(d, requested) {
     coverage: ir.coverage_pct ?? l3.ir?.coverage_pct,
     npuOps: ir.rngd_count ?? l12.rngd_count,
     pytorch: [["출력", `[${(l12.ref_output_shape || []).join(", ")}]`], ["자료형", (l12.ref_output_dtype || "").replace("torch.", "")],
-              ["모듈", `${(l3.captures || []).length}개`]],
+              ...(Array.isArray(l3.captures) ? [["모듈", `${l3.captures.length}개`]] : [])],
     linalg: { ops: l12.ops_before, lines: ir.linalg_lines, markers: ir.markers_summary || l12.markers || {} },
     npu: { ops: countOps(ir.rngd_ops), fusion: l12.fusion || {}, edges: l12.dataflow_edges, templates: l12.pattern_templates },
     unsupported: [],
@@ -226,7 +226,8 @@ function refsCard(v) {
         h("td", {}, h("code", {}, r.op.replace(/^rngd\./, ""))),
         h("td", { class: "num" }, `${r.count}회`),
         h("td", { class: "num" }, r.verified ? fmt.pct(r.rel_err_pct) : "–"),
-        h("td", {}, r.verified ? r.source : h("span", { class: "badge warn" }, "검증 예정"))))))));
+        h("td", {}, r.verified ? r.source
+          : [h("span", { class: "badge warn" }, "NPU 미검증"), r.source && r.source !== "미검증" ? ` ${r.source}` : ""])))))));
 }
 
 function verifySection(v) {

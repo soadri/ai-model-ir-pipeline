@@ -114,7 +114,7 @@ def _run_level3_full_scale() -> dict:
 
     passed, output, _ = run_kernel("pilot_golden_block_dim4096f", timeout=600)
     if output == "TIMEOUT":
-        return {"error": "TIMEOUT (600s)", "profile": "sim_full", "all_passed": False}
+        return {"error": "TIMEOUT (600s)", "profile": "sim_full", "all_passed": False, "pass_count": 0, "total": 1}
 
     def num(pattern, cast=float, default=-1):
         m = re.search(pattern, output)
@@ -137,6 +137,8 @@ def _run_level3_full_scale() -> dict:
         "profile": "sim_full",
         "profile_desc": "Llama-3.1 8B 실스케일 (dim=4096, RoPE+CausalMask)",
         "all_passed": passed,
+        "pass_count": 1 if passed else 0,   # 실규모는 Full Decoder Layer 모듈 하나를 검증
+        "total": 1,
         "scale_info": scale_info,
         "checks": [{
             "module": "Full Decoder Layer (dim=4096)",
