@@ -3,15 +3,27 @@
 
 기존 verify_router.py의 custom_convert 흐름을 옮긴 것으로, 응답 JSON 구조는 그대로입니다.
 
-보안 주의: 입력 코드는 이 프로세스 안에서 그대로 실행됩니다. 아래 키워드 검사는 실수를
-막기 위한 최소한의 장치일 뿐 보안 경계가 아니므로, 이 서버는 사용자 본인의 PC(로컬 Docker)
-에서만 실행해야 하며 외부에 공개된 서비스로 운영해서는 안 됩니다.
+보안 주의: 입력 코드는 그대로 실행됩니다. 아래 키워드 검사는 실수를 막기 위한 최소한의 장치일 뿐
+보안 경계가 아닙니다(2차 자체 점검 F-20에서 우회 확인). v0.8.0부터 서버(API)에서는 다음을 적용합니다.
+  - 실행 잠금을 먼저 잡은 뒤 실행 (동시 요청이 겹치지 않음)
+  - 별도 프로세스에서 실행하고 시간 제한(RNGD_CUSTOM_TIMEOUT, 기본 900초)을 넘으면 프로세스 그룹 종료
+  - RNGD_CUSTOM_CODE=0이면 사용자 코드 실행을 끔
+그래도 서버 파일 읽기 등은 막지 못하므로, 외부에 공개하는 서버는 접근 토큰으로 사용자를 제한하고
+컨테이너 격리(1차년도 안 조치 예정)를 적용해야 합니다. CLI(server.cli convert)는 본인 PC에서
+본인 코드를 실행하는 용도라 같은 프로세스에서 실행합니다.
 """
 from __future__ import annotations
 
 import ast
 import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
 import time
+from collections import Counter
 
 from server import storage
 from server.services.preset_verify import filter_dense_constants
@@ -21,20 +33,32 @@ _BLOCKED = ["os.system", "subprocess", "shutil.rmtree", "open(", "__import__",
             "sys.exit", "os.remove", "os.unlink", "os.rmdir",
             "pathlib", "socket", "requests", "urllib"]
 
-# 연산 종류별 검증 근거 — 기본 모델(Llama-3.1 8B Decoder Layer 구조, 기본 규모)의 Level 3 결과.
-# Release 검증이 매번 같은 조건으로 다시 실행해 Release 노트에 공개하는 값이다.
+# 연산 종류별 검증 근거 — 기본 모델(Llama-3.1 8B Decoder Layer 구조, 기본 규모)의 최근 Level 3 결과에서
+# 읽는다 (v0.8.0, 2차 자체 점검 F-26: 이전에는 코드에 고정한 값이라 재측정 결과를 따라가지 않았음).
 # (사용자 모델 자체의 Level 3 결과는 level3 항목에 따로 있다)
-_NPU_REF = {
-    "rngd.gemm": {"max_diff": None, "rel_err_pct": 1.548,
-                  "source": "기본 모델 FFN(SwiGLU) Level 3 — gemm 커널, 상대 오차 1.548%"},
-    "rngd.batch_gemm": {"max_diff": None, "rel_err_pct": 0.7914,
-                        "source": "기본 모델 Attention Level 3 — batch_gemm 커널, 상대 오차 0.7914%"},
-    "rngd.elementwise": {"max_diff": None, "rel_err_pct": 0.0,
-                         "source": "기본 모델 RMSNorm Level 3 — 원소 단위 커널, 오차 0. 활성화 함수(SiLU·GELU·ReLU)는 이 모델의 Level 3에서 따로 검증"},
-    "rngd.reduce": {"max_diff": None, "rel_err_pct": 0.0,
-                    "source": "기본 모델 RMSNorm Level 3 — 커널 안의 축소(합)를 NPU에서 계산, 오차 0. 독립된 reduce 연산은 CPU 대체 처리"},
-    "rngd.broadcast": {"max_diff": None, "rel_err_pct": 0.0, "source": "데이터 확장 (계산 없음)"},
+_NPU_REF_SOURCE = {  # NPU dialect 연산 → (기본 모델 Level 3 모듈, 설명)
+    "rngd.gemm": ("FFN (SwiGLU)", "기본 모델 FFN(SwiGLU) Level 3 — gemm 커널"),
+    "rngd.batch_gemm": ("Attention", "기본 모델 Attention Level 3 — batch_gemm 커널"),
+    "rngd.elementwise": ("RMSNorm", "기본 모델 RMSNorm Level 3 — 원소 단위 커널. 활성화 함수(SiLU·GELU·ReLU)는 이 모델의 Level 3에서 따로 검증"),
+    "rngd.reduce": ("RMSNorm", "기본 모델 RMSNorm Level 3 — 커널 안의 축소(합)를 NPU에서 계산. 독립된 reduce 연산은 CPU 대체 처리"),
 }
+_NPU_REF_FIXED = {"rngd.broadcast": {"max_diff": None, "rel_err_pct": 0.0, "source": "데이터 확장 (계산 없음)"}}
+
+
+def _npu_ref_table() -> dict:
+    from server.services.preset_verify import load_cache
+    data = load_cache("sim_small") or {}
+    l3 = data.get("level3") or {}
+    by_module = {c.get("module"): c for c in l3.get("checks", []) if c.get("status", "PASS") == "PASS" and c.get("passed")}
+    when = data.get("_cached_at", "")[:16].replace("T", " ")
+    table = dict(_NPU_REF_FIXED)
+    for op, (module, desc) in _NPU_REF_SOURCE.items():
+        c = by_module.get(module)
+        if c and c.get("rel_err_pct") is not None:
+            table[op] = {"max_diff": c.get("max_diff"), "rel_err_pct": c["rel_err_pct"],
+                         "source": f"{desc}, 상대 오차 {c['rel_err_pct']:.4g}% (기본 규모 검증 {when})"}
+    return table
+
 
 # NPU 커널로 검증하지 않은 연산에 함께 표시하는 설명 (검증 근거 표의 「NPU 미검증」 옆)
 _NPU_UNVERIFIED_NOTE = {
@@ -83,7 +107,9 @@ def _level12(model, x) -> dict:
         max_diff = float(np.max(np.abs(ref_out - pt_out)))
         mean_diff = float(np.mean(np.abs(ref_out - pt_out)))
         rel_err = max_diff / max(float(np.max(np.abs(pt_out))), 1e-10) * 100
-        return {"passed": max_diff < 0.01, "max_diff": round(max_diff, 10), "mean_diff": round(mean_diff, 10),
+        # 기본 모델 Level 1-2와 같은 상대 기준 (2차 자체 점검 F-08: 이전에는 출력 크기와 무관한 절대값 0.01)
+        return {"passed": bool(np.isfinite(rel_err)) and rel_err < 1e-2, "criterion": "상대 오차 < 0.01%",
+                "max_diff": round(max_diff, 10), "mean_diff": round(mean_diff, 10),
                 "rel_err_pct": round(rel_err, 6), "output_shape": list(pt_out.shape)}
     except Exception as e:  # noqa: BLE001
         return {"passed": False, "error": str(e)}
@@ -131,8 +157,9 @@ def _npu_refs(report: dict) -> tuple[list[dict], bool]:
     for name, _ in report.get("CONVERTED", []):
         used[name] = used.get(name, 0) + 1
     refs, all_verified = [], True
+    table = _npu_ref_table()
     for op, count in sorted(used.items()):
-        ref = _NPU_REF.get(op)
+        ref = table.get(op)
         if ref:
             refs.append({"op": op, "count": count, "max_diff": ref["max_diff"],
                          "rel_err_pct": ref.get("rel_err_pct"), "source": ref["source"], "verified": True})
@@ -141,6 +168,27 @@ def _npu_refs(report: dict) -> tuple[list[dict], bool]:
                          "source": _NPU_UNVERIFIED_NOTE.get(op, "미검증"), "verified": False})
             all_verified = False
     return refs, all_verified
+
+
+_ACT_LABEL = {"gelu": "GELU (elementwise)", "relu": "ReLU (elementwise)"}
+
+
+def _mark_uncaptured(level3: dict, rngd_ir: str) -> None:
+    """NPU 특화 IR에는 있으나 Level 3 캡처(nn 모듈·F 함수)로 잡지 못한 활성화 함수를 「검증 안 됨」으로
+    결과에 추가한다 (2차 자체 점검 F-19·F-24). 예: torch.relu, torch.clamp(min=0), x.relu()"""
+    from rngd_pipeline.custom_npu_verify import summarize
+    in_ir = Counter(re.findall(r'rngd\.elementwise"[^\n]*?op = "(gelu|relu)"', rngd_ir))
+    captured = Counter(r.get("op_type") for r in level3.get("results", []))
+    for act, n_ir in sorted(in_ir.items()):
+        missing = n_ir - captured.get(_ACT_LABEL[act], 0)
+        for i in range(max(missing, 0)):
+            level3["results"].append({
+                "layer": f"(IR의 {act} 연산 {i + 1})", "type": act.upper(), "shape": "",
+                "op_type": _ACT_LABEL[act], "npu_result": None,
+                "reason": "NPU 특화 IR에는 있으나 Level 3 캡처(nn 모듈·F 함수 호출) 대상이 아닌 표기 — "
+                          "Level 3 검증 안 됨 (torch.relu, torch.clamp(min=0), x.relu() 등)",
+            })
+    level3["summary"] = {**level3.get("summary", {}), **summarize(level3.get("results", []))}
 
 
 def analyze(model, x, code: str, started: float) -> dict:
@@ -179,9 +227,9 @@ def analyze(model, x, code: str, started: float) -> dict:
             pattern_templates = {"error": f"{type(e).__name__}: {e}"}
 
     groups = _group_unsupported(report)
-    converted = len(report.get("CONVERTED", []))
-    total_compute = converted + len(report.get("CPU_FALLBACK", [])) + len(report.get("UNKNOWN", []))
-    coverage = round(converted / max(total_compute, 1) * 100, 1)
+    from rngd_pipeline.e2e_pipeline import conversion_coverage
+    coverage, converted, _ = conversion_coverage(report)
+    coverage = round(coverage, 1)
     marker_summary = {k: len(v) for k, v in report.items() if v}
 
     linalg_ir, rngd_ir = str(compiled), str(module)
@@ -191,7 +239,10 @@ def analyze(model, x, code: str, started: float) -> dict:
         from rngd_pipeline.custom_npu_verify import verify_custom_model_full
         level3 = verify_custom_model_full(model, x)
     except Exception as e:  # noqa: BLE001
-        level3 = {"error": str(e), "summary": {"total_linears": 0, "tested": 0, "passed": 0}}
+        level3 = {"error": str(e), "results": [],
+                  "summary": {"total": 0, "tested": 0, "passed": 0, "skipped": 0, "status": "실패", "all_passed": False}}
+    else:
+        _mark_uncaptured(level3, str(module))
 
     result = {
         "converted_count": converted,
@@ -234,10 +285,61 @@ def analyze(model, x, code: str, started: float) -> dict:
         "pass_l12": 1 if level12.get("passed") else 0,
         "total_l12": 1,
         "pass_l3": summary.get("passed", 0),
-        "total_l3": summary.get("tested", 0),
+        "total_l3": summary.get("total", summary.get("tested", 0)),
         "fusion": fusion_dict,
         "markers": marker_summary,
         "rngd_ir": filter_dense_constants(rngd_ir),
         "linalg_ir": filter_dense_constants(linalg_ir),
     })
     return result
+
+
+# ── 서버(API)용 격리 실행 (v0.8.0, 2차 자체 점검 F-20 단기 조치) ─────────────
+
+def enabled() -> bool:
+    return os.environ.get("RNGD_CUSTOM_CODE", "1").strip() not in ("0", "false", "off")
+
+
+def run_isolated(code: str, timeout: int | None = None) -> dict:
+    """사용자 코드를 별도 프로세스에서 실행한다. 호출하는 쪽이 실행 잠금을 잡고 있어야 한다."""
+    if not enabled():
+        return {"error": "이 서버에서는 사용자 코드 실행이 꺼져 있습니다 (RNGD_CUSTOM_CODE=0)."}
+    timeout = timeout or int(os.environ.get("RNGD_CUSTOM_TIMEOUT", "900"))
+    from rngd_pipeline import config
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "server.services.custom_worker"], cwd=str(config.PROJECT_ROOT),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(code, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        return {"error": f"실행 시간 제한({timeout}초)을 넘어 중단했습니다."}
+    for line in reversed((out or "").splitlines()):
+        if line.startswith(_RESULT_MARK):
+            return json.loads(line[len(_RESULT_MARK):])
+    tail = "\n".join((err or out or "").strip().splitlines()[-3:])
+    return {"error": f"사용자 코드 실행 프로세스가 결과 없이 끝났습니다 (종료 코드 {proc.returncode}). {tail}"}
+
+
+_RESULT_MARK = "@@RNGD_RESULT@@ "
+
+
+def worker_main() -> int:
+    code = sys.stdin.read()
+    started = time.time()
+    try:
+        model, x = prepare(code)
+        result = analyze(model, x, code, started)
+    except InputError as e:
+        result = {"error": str(e)}
+    except Exception as e:  # noqa: BLE001 — 사용자 코드 실행 오류
+        result = {"error": f"{type(e).__name__}: {e}"}
+    sys.stdout.write("\n" + _RESULT_MARK + json.dumps(result, ensure_ascii=False, default=str) + "\n")
+    sys.stdout.flush()
+    return 0

@@ -73,38 +73,28 @@ def _pad_to_kernel_shape(t, target_rows, target_cols):
 
 
 def _run_single_gemm(x_data, w_data, expected_data, label="gemm"):
-    """단일 gemm 커널 실행 — 커스텀 데이터를 주입해 실행하고 원본은 자동 복원
+    """단일 gemm 커널 실행 — 데이터를 주입해 실행하고 원본은 자동 복원.
+    판정은 level3_judge(레지스트리 contraction 기준, 전체 원소)에서 한다 (v0.8.0).
 
     Returns:
-        {"passed": bool, "max_diff": float, "elapsed": float, "detail": str}
+        {"passed", "status", "max_diff", "rel_err_pct", "judgment", "elapsed", "detail"}
     """
+    from .level3_judge import run_and_judge
     inputs = {
         "golden_ffn_gate_a.bin": f32_to_bf16_bytes(x_data),
         "golden_ffn_gate_b.bin": f32_to_bf16_bytes(w_data),
         "golden_ffn_gate_expected.bin": f32_to_bf16_bytes(expected_data),
     }
-
-    t0 = time.time()
-    passed, log, _stats = run_kernel("pilot_golden_ffn_gate", inputs=inputs)
-    elapsed = time.time() - t0
-
-    # diff 추출
-    diffs = re.findall(r"diff=([\d.e+-]+)", log)
-    max_diff = max(float(d) for d in diffs) if diffs else None
-
-    # expected/actual 추출
-    expected_vals = re.findall(r"expected=bf16\(([-\d.e]+)\)", log)
-    actual_vals = re.findall(r"actual=bf16\(([-\d.e]+)\)", log)
-
-    detail = f"{label}: {'PASS' if passed else 'FAIL'}"
-    if expected_vals:
-        detail += f", sample: expected={expected_vals[0]} actual={actual_vals[0]}"
-
+    results, elapsed, log = run_and_judge("pilot_golden_ffn_gate", ["gemm"], inputs=inputs)
+    j = results["gemm"]
     return {
-        "passed": passed,
-        "max_diff": max_diff,
-        "elapsed": round(elapsed, 2),
-        "detail": detail,
+        "passed": j.passed,
+        "status": j.status,
+        "max_diff": j.max_diff,
+        "rel_err_pct": j.rel_err_pct,
+        "judgment": j.reason,
+        "elapsed": elapsed,
+        "detail": f"{label}: {j.status} — {j.reason}",
         "log_tail": "\n".join(log.strip().split('\n')[-5:]),
     }
 
@@ -294,7 +284,8 @@ def verify_custom_linears(model, x):
                 npu_accumulated += partial
             npu_accumulated = truncate_to_bf16(npu_accumulated)
             
-            # 누적 오차 계산
+            # 누적 오차 추정: 아래 값은 NPU 출력이 아니라 타일별 bf16 반올림을 CPU에서 흉내 낸 추정치다
+            # (2차 자체 점검 조치: 화면에 「추정」으로 표시). 판정에는 쓰지 않는다.
             accum_diff = torch.abs(pytorch_ref - npu_accumulated)
             accum_max_diff = float(accum_diff.max())
             accum_mean_diff = float(accum_diff.mean())
@@ -320,6 +311,8 @@ def verify_custom_linears(model, x):
                     "pad_efficiency": pad_ratio,
                     "tile_results": tile_metrics,
                     "accumulation": {
+                        "estimated": True,
+                        "note": "CPU에서 타일별 bf16 반올림을 흉내 낸 추정치 (NPU 출력 아님, 판정에 쓰지 않음)",
                         "max_diff": round(accum_max_diff, 6),
                         "mean_diff": round(accum_mean_diff, 6),
                         "rel_err_pct": accum_rel_err,
@@ -350,21 +343,9 @@ def verify_custom_linears(model, x):
                 "npu_result": None,
             })
     
-    # 요약
-    tested = [r for r in results if r.get("npu_result")]
-    passed = [r for r in tested if r["npu_result"]["passed"]]
-    skipped = [r for r in results if not r.get("npu_result")]
-    
-    return {
-        "results": results,
-        "summary": {
-            "total_linears": len(results),
-            "tested": len(tested),
-            "passed": len(passed),
-            "skipped": len(skipped),
-            "all_passed": len(passed) == len(tested) and len(tested) > 0,
-        }
-    }
+    summary = summarize(results)
+    summary["total_linears"] = summary["total"]
+    return {"results": results, "summary": summary}
 
 
 
@@ -374,22 +355,43 @@ def _f32_bytes(data):
     return struct.pack(f"<{len(data)}f", *data)
 
 
-def _run_custom_bin(bin_name, inputs, timeout=120):
-    """custom_verify bin 실행 — 입력 데이터를 주입해 실행"""
-    t0 = time.time()
-    passed, log, _stats = run_kernel(bin_name, timeout, inputs=inputs)
-    elapsed = time.time() - t0
-
-    # 개별 테스트 결과 파싱
-    test_results = {}
-    for match in re.finditer(r"PASS: (\w+) max_diff=([\d.e+-]+)", log):
-        test_results[match.group(1)] = float(match.group(2))
-
+def _run_custom_bin(bin_name, inputs, targets, timeout=120):
+    """custom_verify bin 실행 — 입력 데이터를 주입해 실행하고 대상별로 판정 (v0.8.0)"""
+    from .level3_judge import run_and_judge
+    results, elapsed, log = run_and_judge(bin_name, targets, timeout=timeout, inputs=inputs)
     return {
-        "passed": passed,
-        "elapsed": round(elapsed, 2),
-        "test_results": test_results,
+        "passed": all(j.passed for j in results.values()),
+        "status": "PASS" if all(j.passed for j in results.values()) else "FAIL",
+        "elapsed": elapsed,
+        "test_results": {t: j.max_diff for t, j in results.items()},
+        "judgments": {t: j.reason for t, j in results.items()},
+        "rel_err_pct": {t: j.rel_err_pct for t, j in results.items()},
         "log_tail": "\n".join(log.strip().split("\n")[-5:]),
+    }
+
+
+def summarize(results: list[dict]) -> dict:
+    """레이어 결과 집계 (2차 자체 점검 F-19 조치).
+
+    status: 전체 통과(모든 레이어를 시험해 모두 통과) / 부분 검증(시험한 레이어는 모두 통과했으나
+    시험하지 못한 레이어가 있음) / 실패. all_passed는 「전체 통과」일 때만 True다.
+    """
+    tested = [r for r in results if r.get("npu_result")]
+    passed = [r for r in tested if r["npu_result"].get("passed")]
+    skipped = [r for r in results if not r.get("npu_result")]
+    if tested and len(passed) == len(tested) and not skipped:
+        status = "전체 통과"
+    elif tested and len(passed) == len(tested):
+        status = "부분 검증"
+    else:
+        status = "실패"
+    return {
+        "total": len(results),
+        "tested": len(tested),
+        "passed": len(passed),
+        "skipped": len(skipped),
+        "status": status,
+        "all_passed": status == "전체 통과",
     }
 
 
@@ -462,7 +464,7 @@ def verify_custom_rmsnorm(model, x):
             "custom_elem_xnorm_rsqrt.bin": _f32_bytes(rsqrt_expected),
             "custom_elem_xnorm_expected.bin": _f32_bytes(xnorm_expected),
         }
-        npu_result = _run_custom_bin("custom_verify_elementwise", inputs)
+        npu_result = _run_custom_bin("custom_verify_elementwise", inputs, ["pow2", "rsqrt", "xnorm"])
         
         results.append({
             "layer": name,
@@ -472,13 +474,7 @@ def verify_custom_rmsnorm(model, x):
         })
 
     
-    tested = len(results)
-    passed = sum(1 for r in results if r["npu_result"]["passed"])
-    
-    return {
-        "results": results,
-        "summary": {"tested": tested, "passed": passed, "all_passed": tested == passed and tested > 0}
-    }
+    return {"results": results, "summary": summarize(results)}
 
 
 def verify_custom_silu(model, x):
@@ -555,7 +551,7 @@ def verify_custom_silu(model, x):
             "custom_silu_input.bin": _f32_bytes(inp_list),
             "custom_silu_expected.bin": _f32_bytes(silu_expected),
         }
-        npu_result = _run_custom_bin("custom_verify_silu", inputs)
+        npu_result = _run_custom_bin("custom_verify_silu", inputs, ["silu"])
         
         results.append({
             "layer": name,
@@ -565,13 +561,7 @@ def verify_custom_silu(model, x):
         })
 
     
-    tested = len(results)
-    passed = sum(1 for r in results if r["npu_result"]["passed"])
-    
-    return {
-        "results": results,
-        "summary": {"tested": tested, "passed": passed, "all_passed": tested == passed and tested > 0}
-    }
+    return {"results": results, "summary": summarize(results)}
 
 
 def verify_custom_gelu(model, x):
@@ -645,7 +635,7 @@ def verify_custom_gelu(model, x):
             "custom_gelu_input.bin": _f32_bytes(inp_list),
             "custom_gelu_expected.bin": _f32_bytes(expected),
         }
-        npu_result = _run_custom_bin("custom_verify_gelu", inputs)
+        npu_result = _run_custom_bin("custom_verify_gelu", inputs, ["gelu"])
         results.append({
             "layer": name,
             "type": "GELU",
@@ -653,12 +643,7 @@ def verify_custom_gelu(model, x):
             "npu_result": npu_result,
         })
 
-    tested = len(results)
-    passed = sum(1 for r in results if r["npu_result"]["passed"])
-    return {
-        "results": results,
-        "summary": {"tested": tested, "passed": passed, "all_passed": tested == passed and tested > 0}
-    }
+    return {"results": results, "summary": summarize(results)}
 
 def verify_custom_relu(model, x):
     """커스텀 모델에서 ReLU 활성화 검증
@@ -732,7 +717,7 @@ def verify_custom_relu(model, x):
             "custom_relu_input.bin": _f32_bytes(inp_list),
             "custom_relu_expected.bin": _f32_bytes(expected),
         }
-        npu_result = _run_custom_bin("custom_verify_relu", inputs)
+        npu_result = _run_custom_bin("custom_verify_relu", inputs, ["relu"])
         results.append({
             "layer": name,
             "type": "ReLU",
@@ -740,12 +725,7 @@ def verify_custom_relu(model, x):
             "npu_result": npu_result,
         })
 
-    tested = len(results)
-    passed = sum(1 for r in results if r["npu_result"]["passed"])
-    return {
-        "results": results,
-        "summary": {"tested": tested, "passed": passed, "all_passed": tested == passed and tested > 0}
-    }
+    return {"results": results, "summary": summarize(results)}
 
 
 def verify_custom_model_full(model, x):
@@ -786,20 +766,9 @@ def verify_custom_model_full(model, x):
         r["op_type"] = "ReLU (elementwise)"
         all_results.append(r)
     
-    tested = sum(1 for r in all_results if r.get("npu_result"))
-    passed = sum(1 for r in all_results if r.get("npu_result") and r["npu_result"].get("passed"))
-    skipped = sum(1 for r in all_results if not r.get("npu_result"))
-    
-    return {
-        "results": all_results,
-        "summary": {
-            "total_layers": len(all_results),
-            "tested": tested,
-            "passed": passed,
-            "skipped": skipped,
-            "all_passed": tested == passed and tested > 0,
-        }
-    }
+    summary = summarize(all_results)
+    summary["total_layers"] = summary["total"]
+    return {"results": all_results, "summary": summary}
 
 
 if __name__ == "__main__":

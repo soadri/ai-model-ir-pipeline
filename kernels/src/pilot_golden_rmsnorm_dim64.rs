@@ -51,6 +51,7 @@ mod tests {
             result.extend(normed);
         }
 
+        rngd_tcp_kernel_dev::report_measure("rmsnorm_dim64", &expected[..64], &result[..64]);
         println!("\n=== RMSNorm dim=64 (0.6) ===");
         let mut max_diff: f32 = 0.0;
         for i in 0..4 {
@@ -62,7 +63,6 @@ mod tests {
             let diff = (expected[i] - result[i]).abs();
             if diff > max_diff { max_diff = diff; }
         }
-        assert!(max_diff < 0.001, "mismatch: max_diff={max_diff}");
-        println!("PASS: max_diff={:.6}", max_diff);
+        println!("DONE: rmsnorm_dim64 max_diff={:.6} (판정은 Python)", max_diff);
     }
 }

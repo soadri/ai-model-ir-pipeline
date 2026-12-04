@@ -29,6 +29,7 @@ mod tests {
         let out_hbm = launch(custom_gelu_small_kernel, (&mut ctx, &x_hbm)).await.unwrap();
         let result: Vec<f32> = out_hbm.to_host::<m![A]>(&mut ctx.pdma).await.unwrap().into_vec();
 
+        rngd_tcp_kernel_dev::report_measure("gelu", &expected[..A::SIZE], &result[..A::SIZE]);
         println!("=== custom gelu ===");
         let mut max_diff: f32 = 0.0;
         for i in 0..A::SIZE {
@@ -38,7 +39,6 @@ mod tests {
                 println!("  [{}] expected={:.6} actual={:.6} diff={:.6}", i, expected[i], result[i], diff);
             }
         }
-        assert!(max_diff < 0.01, "gelu mismatch: max_diff={max_diff}");
-        println!("PASS: gelu max_diff={:.6}", max_diff);
+        println!("DONE: gelu max_diff={:.6} (판정은 Python)", max_diff);
     }
 }

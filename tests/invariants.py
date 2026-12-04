@@ -1,0 +1,150 @@
+"""
+판정 구조 불변식 시험 (v0.8.0, 2차 자체 점검 F-06 재발 방지) — PyTorch·시뮬레이터 없이 실행
+
+    python tests/invariants.py
+
+판정 기준이 한 곳(레지스트리)에만 있고, 문서와 같으며, 커널이 판정하지 않고, 판정 함수가 실패를
+기본값으로 하는지 확인한다. 하나라도 어기면 종료 코드 1로 끝나 CI가 실패한다.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+os.environ.setdefault("RNGD_VAR_DIR", tempfile.mkdtemp(prefix="rngd-inv-"))
+
+from rngd_pipeline import config, data_integrity, registry  # noqa: E402
+from rngd_pipeline.tolerance_policy import judge, judge_kernel_output, parse_measures  # noqa: E402
+
+FAILS: list[str] = []
+
+
+def check(cond: bool, name: str, detail: str = "") -> None:
+    print(f"  {'✓' if cond else '✗'} {name}" + (f" — {detail}" if detail and not cond else ""))
+    if not cond:
+        FAILS.append(name)
+
+
+def code_only(path: Path) -> str:
+    """주석과 docstring을 뺀 코드 (설명 문장에 나오는 옛 이름은 검사하지 않음)"""
+    import ast
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        body = getattr(node, "body", None)
+        if isinstance(body, list) and body and isinstance(body[0], ast.Expr) \
+                and isinstance(getattr(body[0], "value", None), ast.Constant) and isinstance(body[0].value.value, str):
+            body[0] = ast.Pass()
+    return ast.unparse(tree)
+
+
+def measure(name, max_diff, ref_max, n=64, n_a=None, n_c=None, nonfinite=0):
+    d = {"name": name, "n_expected": n, "n_actual": n if n_a is None else n_a,
+         "n_compared": n if n_c is None else n_c, "nonfinite": nonfinite, "max_diff": max_diff, "ref_max": ref_max}
+    return "RNGD_MEASURE " + json.dumps(d)
+
+
+def main() -> int:
+    registry.build_db(force=True)
+    fams = registry.load_tolerance_families()
+    targets = registry.load_judgment_targets()
+
+    print("1. 기준은 레지스트리 한 곳: ops.tolerance 표시가 계열 기준과 같음 (M-12 회귀)")
+    con = registry._con()
+    rows = con.execute("SELECT op_name, family, tolerance FROM ops").fetchall()
+    con.close()
+    bad = [r["op_name"] for r in rows if r["family"] not in fams or r["tolerance"] != registry.format_tolerance(r["family"])]
+    check(not bad, "변환 규칙 26개의 허용 오차 표시 = tolerance_families", f"불일치 {bad}")
+    check(all(t["family"] in fams for t in targets.values()), "판정 대상의 계열 기준이 모두 있음")
+
+    print("2. 레지스트리 기준 = 문서(docs/GUIDE.md) 기준, 문서보다 느슨할 수 없음")
+    guide = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
+    m = re.search(r"<!-- tolerance-table.*?-->(.*?)<!-- /tolerance-table -->", guide, re.S)
+    doc = {}
+    for line in (m.group(1) if m else "").splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) >= 3 and cells[0] in fams:
+            doc[cells[0]] = (float(cells[1].rstrip("%")) / 100, float(cells[2]))
+    check(set(doc) == set(fams), "문서 표에 모든 계열이 있음", f"문서 {sorted(doc)}, 레지스트리 {sorted(fams)}")
+    for fam, f in fams.items():
+        if fam in doc:
+            check((f["rel_tol"], f["ref_floor"]) == doc[fam], f"{fam}: 레지스트리 {f['rel_tol']:g}/{f['ref_floor']:g} = 문서 {doc[fam][0]:g}/{doc[fam][1]:g}")
+
+    print("3. 커널은 판정하지 않음: 판정 대상 커널에 측정값 출력이 있고 판정 assert·허용 오차가 없음")
+    src = ROOT / "kernels" / "src"
+    by_bin: dict[str, list[str]] = {}
+    for t, info in targets.items():
+        by_bin.setdefault(info["kernel_bin"], []).append(t)
+    for b, ts in sorted(by_bin.items()):
+        text = (src / f"{b}.rs").read_text(encoding="utf-8")
+        code = "\n".join(line.split("//")[0] for line in text.splitlines())
+        missing = [t for t in ts if f'report_measure("{t}"' not in code]
+        asserts = re.findall(r"assert(?:_eq|_ne)?!\s*\(", code)
+        check(not missing and not asserts, f"{b}", f"측정값 출력 없음 {missing}, assert {len(asserts)}개")
+    tp = code_only(ROOT / "rngd_pipeline" / "tolerance_policy.py")
+    check(not re.search(r"MODULE_TOLERANCE|SCALE_FACTOR|v06_scale|abs_tol", tp), "판정 함수에 허용 오차 상수·배율 없음")
+    for f in ("npu_direct_verify.py", "custom_npu_verify.py"):
+        t = code_only(ROOT / "rngd_pipeline" / f)
+        check(not re.search(r"check_tolerance|v06_scale|max_diff\s*<\s*0\.0", t), f"{f}에 별도 판정 경로 없음")
+    t = code_only(ROOT / "server" / "services" / "preset_verify.py")
+    check("run_kernel(" not in t, "실규모 경로도 단일 판정 경로(run_and_judge) 사용")
+
+    print("4. 판정 함수: 엄격한 쪽 우선, 실패 기본값 (F-06, M-09 회귀)")
+    check(not judge("attn_dim64", parse_measures(measure("attn_dim64", 0.0511, 1.0))["attn_dim64"]).passed,
+          "contraction 상대 5.11% → 실패 (절대 오차가 작아도)")
+    check(judge("attn_dim64", parse_measures(measure("attn_dim64", 0.0499, 1.0))["attn_dim64"]).passed,
+          "contraction 상대 4.99% → 통과")
+    check(not judge("attn_dim64", parse_measures(measure("attn_dim64", 0.300049, 0.3496))["attn_dim64"]).passed,
+          "M-07 +0.3 사례(상대 85.8%) → 실패")
+    check(not judge("gelu", parse_measures(measure("gelu", 0.011, 1.0))["gelu"]).passed, "elementwise 상대 1.1% → 실패")
+    check(judge("relu", parse_measures(measure("relu", 0.0, 0.0))["relu"]).passed, "기대값이 모두 0이고 오차 0 → 통과 (분모 하한)")
+    check(not judge("relu", parse_measures(measure("relu", 1e-4, 0.0))["relu"]).passed, "기대값 0, 오차 1e-4 → 실패 (분모 하한 0.001의 1%)")
+    check(not judge_kernel_output("ffn_dim64", True, "max_diff=0.01 ref_max=1.0").passed, "측정값 줄 없음 → 실패")
+    check(not judge_kernel_output("ffn_dim64", True, measure("ffn_dim64", 0.0, 1.0, n=64, n_c=8)).passed,
+          "일부 원소만 비교(M-06c 유형) → 실패")
+    check(not judge_kernel_output("ffn_dim64", True, measure("ffn_dim64", 0.0, 1.0, n=64, n_a=63)).passed, "원소 수 불일치 → 실패")
+    check(not judge_kernel_output("ffn_dim64", True, measure("ffn_dim64", 0.0, 1.0, nonfinite=1)).passed, "NaN 포함 → 실패")
+    check(not judge_kernel_output("ffn_dim64", False, measure("ffn_dim64", 0.0, 1.0)).passed, "커널 실행 실패 → 실패")
+    dup = measure("ffn_dim64", 0.0, 1.0) + "\n" + measure("ffn_dim64", 0.0, 1.0)
+    check(not judge_kernel_output("ffn_dim64", True, dup).passed, "같은 측정값 두 번 → 실패")
+    check(not judge_kernel_output("unknown_target", True, measure("unknown_target", 0.0, 1.0)).passed, "레지스트리에 없는 대상 → 실패")
+    check(not judge_kernel_output("ffn_dim64", True, measure("ffn_dim64", 0.0, 1.0), {"ok": False, "reason": "x"}).passed,
+          "체크섬 불일치 → 실행 결과와 관계없이 실패")
+
+    print("5. 기준 데이터 체크섬 (F-18, M-07·M-08 회귀)")
+    for t, info in sorted(targets.items()):
+        if info["data_globs"] and t != "block_dim4096f":   # 실규모 데이터는 저장소에 없음
+            r = data_integrity.verify(info["data_globs"])
+            check(r["ok"], f"{t}: {r['reason']}")
+    r = data_integrity.verify(targets["block_dim4096f"]["data_globs"])
+    check(not r["ok"], "실규모 데이터가 체크섬 목록에 없으면 실패 (실패 기본값)")
+    tmp = Path(tempfile.mkdtemp(prefix="rngd-data-"))
+    try:
+        shutil.copytree(config.KERNEL_DATA_DIR, tmp / "data")
+        shutil.copytree(config.KERNEL_DIR / "src", tmp / "src")
+        orig = config.KERNEL_DATA_DIR
+        config.KERNEL_DATA_DIR = tmp / "data"
+        f = tmp / "data" / "attn_dim64_expected.bin"
+        b = bytearray(f.read_bytes()); b[0] ^= 0x01; f.write_bytes(bytes(b))
+        check(not data_integrity.verify(targets["attn_dim64"]["data_globs"])["ok"], "기대값 1비트 변경 → 실패")
+        f = tmp / "data" / "block_dim64_q_proj.bin"
+        f.write_bytes(bytes(len(f.read_bytes())))
+        check(not data_integrity.verify(targets["block_dim64"]["data_globs"])["ok"], "가중치 파일을 0으로 → 실패")
+        (tmp / "data" / "ffn_dim64_wd.bin").unlink()
+        check(not data_integrity.verify(targets["ffn_dim64"]["data_globs"])["ok"], "기준 데이터 파일 삭제 → 실패")
+        config.KERNEL_DATA_DIR = orig
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print(f"\n{'불변식 모두 만족' if not FAILS else f'위반 {len(FAILS)}건: {FAILS}'}")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -35,6 +35,7 @@ mod tests {
         let out_hbm = launch(pilot_golden_rmsnorm_mul_kernel, (&mut ctx, &x_hbm)).await.unwrap();
         let result: Vec<f32> = out_hbm.to_host::<m![A]>(&mut ctx.pdma).await.unwrap().into_vec();
 
+        rngd_tcp_kernel_dev::report_measure("pow2", &expected[..A::SIZE], &result[..A::SIZE]);
         println!("=== custom pow2 ===");
         let mut max_diff: f32 = 0.0;
         for i in 0..A::SIZE {
@@ -44,8 +45,7 @@ mod tests {
                 println!("  [{}] expected={:.6} actual={:.6} diff={:.6}", i, expected[i], result[i], diff);
             }
         }
-        assert!(max_diff < 0.001, "pow2 mismatch: max_diff={max_diff}");
-        println!("PASS: pow2 max_diff={:.6}", max_diff);
+        println!("DONE: pow2 max_diff={:.6} (판정은 Python)", max_diff);
     }
 
     #[tokio::test]
@@ -59,6 +59,7 @@ mod tests {
         let out_hbm = launch(pilot_golden_rmsnorm_rsqrt_kernel, (&mut ctx, &x_hbm)).await.unwrap();
         let result: Vec<f32> = out_hbm.to_host::<m![A]>(&mut ctx.pdma).await.unwrap().into_vec();
 
+        rngd_tcp_kernel_dev::report_measure("rsqrt", &expected[..A::SIZE], &result[..A::SIZE]);
         println!("=== custom rsqrt ===");
         let mut max_diff: f32 = 0.0;
         for i in 0..A::SIZE {
@@ -68,8 +69,7 @@ mod tests {
                 println!("  [{}] expected={:.6} actual={:.6} diff={:.6}", i, expected[i], result[i], diff);
             }
         }
-        assert!(max_diff < 0.001, "rsqrt mismatch: max_diff={max_diff}");
-        println!("PASS: rsqrt max_diff={:.6}", max_diff);
+        println!("DONE: rsqrt max_diff={:.6} (판정은 Python)", max_diff);
     }
 
     #[tokio::test]
@@ -86,6 +86,7 @@ mod tests {
         let out_hbm = launch(pilot_golden_rmsnorm_xnorm_kernel, (&mut ctx, &x_hbm, &r_hbm)).await.unwrap();
         let result: Vec<f32> = out_hbm.to_host::<m![AX]>(&mut ctx.pdma).await.unwrap().into_vec();
 
+        rngd_tcp_kernel_dev::report_measure("xnorm", &expected[..AX::SIZE], &result[..AX::SIZE]);
         println!("=== custom xnorm ===");
         let mut max_diff: f32 = 0.0;
         for i in 0..AX::SIZE {
@@ -95,7 +96,6 @@ mod tests {
                 println!("  [{}] expected={:.6} actual={:.6} diff={:.6}", i, expected[i], result[i], diff);
             }
         }
-        assert!(max_diff < 0.001, "xnorm mismatch: max_diff={max_diff}");
-        println!("PASS: xnorm max_diff={:.6}", max_diff);
+        println!("DONE: xnorm max_diff={:.6} (판정은 Python)", max_diff);
     }
 }

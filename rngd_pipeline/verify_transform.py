@@ -76,7 +76,10 @@ class VerifyResult:
         return sum(1 for c in self.checks if not c.passed)
 
 
-def verify_transform(model, example_input, model_name="model"):
+def verify_transform(model, example_input, model_name="model", expect=None):
+    """expect: 기본 모델처럼 결과를 알고 있는 경우의 기대값 {coverage_pct, unknown, fusion}.
+    주어지면 커버리지·미분류·복합 패턴 항목을 기대값과의 일치로 판정한다(2차 자체 점검 F-16).
+    주어지지 않으면(사용자 모델) 공통 기준(커버리지 80%, 미분류 10%, 패턴 1개 이상)을 쓴다."""
     """모델의 IR 변환을 자동 검증.
 
     Args:
@@ -255,34 +258,53 @@ def verify_transform(model, example_input, model_name="model"):
     ))
 
     # 검증 4: CPU_FALLBACK 비율
-    cpu_fallback = len(report.get("CPU_FALLBACK", []))
-    total_compute = len(specs) + cpu_fallback + sum(1 for n, r in report.get("UNKNOWN", []) if "linalg.generic" in n)
-    coverage = len(specs) / max(total_compute, 1) * 100
-    checks.append(VerifyCheck(
-        name="연산 변환 커버리지",
-        passed=coverage >= 80.0,
-        expected="≥ 80%",
-        actual=f"{coverage:.1f}% ({len(specs)}/{total_compute})",
-        detail="계산 op 중 80% 이상이 rngd.*로 변환되어야 함",
-    ))
+    from .e2e_pipeline import conversion_coverage
+    coverage, n_conv, total_compute = conversion_coverage(report)
+    if expect is not None:
+        checks.append(VerifyCheck(
+            name="연산 변환 커버리지",
+            passed=round(coverage, 1) >= expect["coverage_pct"],
+            expected=f"= {expect['coverage_pct']:g}% (기본 모델 기대값)",
+            actual=f"{coverage:.1f}% ({n_conv}/{total_compute})",
+            detail="기본 모델은 알려진 커버리지와 같아야 함. 변환 규칙이 하나라도 빠지면 실패",
+        ))
+    else:
+        checks.append(VerifyCheck(
+            name="연산 변환 커버리지",
+            passed=coverage >= 80.0,
+            expected="≥ 80%",
+            actual=f"{coverage:.1f}% ({n_conv}/{total_compute})",
+            detail="계산 op 중 80% 이상이 rngd.*로 변환되어야 함",
+        ))
 
     # 검증 5: 데이터 흐름 연결성 (rngd 간 내부 간선이 존재)
+    edge_min = len(specs) * 0.3
     checks.append(VerifyCheck(
         name="데이터 흐름 연결성",
-        passed=rngd_edges >= len(specs) * 0.3,
-        expected=f"≥ {int(len(specs) * 0.3)} 간선",
+        passed=rngd_edges >= edge_min,
+        expected=f"≥ {edge_min:.1f} 간선 (연산 수 × 0.3)",
         actual=f"{rngd_edges} 간선",
         detail="rngd.* op 간 내부 데이터 의존 관계가 충분히 존재해야 함 (고립된 op이 아님)",
     ))
 
     # 검증 6: 복합 패턴 식별
-    checks.append(VerifyCheck(
-        name="복합 패턴 식별",
-        passed=len(groups) > 0,
-        expected="> 0 그룹",
-        actual=f"{len(groups)}개 그룹 ({dict(fusion_counter)})",
-        detail="RMSNorm, Softmax 등 복합 패턴이 최소 1개 이상 감지되어야 함",
-    ))
+    if expect is not None:
+        exp_f = dict(expect["fusion"])
+        checks.append(VerifyCheck(
+            name="복합 패턴 식별",
+            passed=dict(fusion_counter) == exp_f,
+            expected=f"= {exp_f} (기본 모델 기대값)",
+            actual=f"{len(groups)}개 그룹 ({dict(fusion_counter)})",
+            detail="기본 모델은 알려진 패턴 구성과 종류·개수가 모두 같아야 함",
+        ))
+    else:
+        checks.append(VerifyCheck(
+            name="복합 패턴 식별",
+            passed=len(groups) > 0,
+            expected="> 0 그룹",
+            actual=f"{len(groups)}개 그룹 ({dict(fusion_counter)})",
+            detail="RMSNorm, Softmax 등 복합 패턴이 최소 1개 이상 감지되어야 함",
+        ))
 
     # 검증 7: 각 rngd.* op의 출력 shape 유효성
     invalid_shapes = []
@@ -314,10 +336,12 @@ def verify_transform(model, example_input, model_name="model"):
 
     # 검증 9: UNKNOWN op 비율
     unknown_count = len(report.get("UNKNOWN", []))
+    unknown_max = expect["unknown"] if expect is not None else len(ops_after) * 0.1
     checks.append(VerifyCheck(
         name="미분류(UNKNOWN) op 비율",
-        passed=unknown_count <= len(ops_after) * 0.1,
-        expected=f"≤ {int(len(ops_after) * 0.1)}개 (전체의 10%)",
+        passed=unknown_count <= unknown_max,
+        expected=(f"≤ {unknown_max}개 (기본 모델 기대값)" if expect is not None
+                  else f"≤ {unknown_max:.1f}개 (전체의 10%)"),
         actual=f"{unknown_count}개",
         detail="분류되지 않은 op이 많으면 파이프라인 커버리지에 빈틈이 있음",
     ))

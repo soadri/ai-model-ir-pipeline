@@ -27,6 +27,15 @@ SCALES = {
 }
 DEFAULT_SCALE = "sim_small"
 
+# 기본 모델 Level 1-2 기대값 (2차 자체 점검 F-16): 사용자 모델용 공통 기준(커버리지 80% 등) 대신
+# 기본 모델은 알려진 결과와 정확히 같아야 통과한다. 규모와 관계없이 같은 Decoder Layer 구조이므로
+# 기대값도 같다. 복합 패턴 구성이 바뀌면 이 값을 함께 고치고 변경 이력(CHANGELOG)에 사유를 남긴다.
+LEVEL12_EXPECT = {
+    "coverage_pct": 100.0,
+    "unknown": 0,
+    "fusion": {"RMSNORM": 2, "SOFTMAX": 1, "SILU": 1, "RESIDUAL": 2, "ATTENTION": 1, "FFN": 1},
+}
+
 # Level 3 결과와 함께 저장하는 커널: 모듈명 → 검증 프로파일의 커널 키
 _KERNEL_MODULES = [("RMSNorm", "rmsnorm"), ("FFN", "ffn"), ("Attention", "attn"), ("FullBlock", "block")]
 
@@ -71,6 +80,8 @@ def run_level12(scale: str = DEFAULT_SCALE) -> dict:
     from rngd_pipeline.verify_transform import verify_transform
 
     sd = _scale(scale)
+    # seed 고정 (2차 자체 점검 F-05): 실행마다 가중치·입력이 달라져 수치가 흔들리지 않게 함
+    torch.manual_seed(42)
     # 기존 대시보드 기준 모델 구성 유지: seq 길이만큼의 RoPE 버퍼, n_rep=1이어도 KV 반복
     model = LlamaDecoderLayer(sd["dim"], sd["hidden"], sd["n_heads"], sd["n_kv_heads"],
                               sd["head_dim"], sd["seq"], always_repeat_kv=True)
@@ -78,7 +89,7 @@ def run_level12(scale: str = DEFAULT_SCALE) -> dict:
     x = torch.randn(1, sd["seq"], sd["dim"])
     model_name = (f"LlamaDecoderLayer(dim={sd['dim']}, hidden={sd['hidden']}, n_heads={sd['n_heads']}, "
                   f"n_kv_heads={sd['n_kv_heads']}, GQA+RoPE)")
-    result = verify_transform(model, x, model_name)
+    result = verify_transform(model, x, model_name, expect=LEVEL12_EXPECT)
 
     return {
         "model": result.model_name,
@@ -109,10 +120,11 @@ def run_level12(scale: str = DEFAULT_SCALE) -> dict:
 # ── Level 3 ───────────────────────────────────────────────────────
 
 def _run_level3_full_scale() -> dict:
-    """sim_full: 실규모 Decoder Layer 커널 단일 실행"""
-    from rngd_pipeline.kernel_backend import run_kernel
+    """sim_full: 실규모 Decoder Layer 커널 단일 실행 (판정은 다른 규모와 같은 경로)"""
+    from rngd_pipeline.level3_judge import run_and_judge
 
-    passed, output, _ = run_kernel("pilot_golden_block_dim4096f", timeout=600)
+    results, elapsed, output = run_and_judge("pilot_golden_block_dim4096f", ["block_dim4096f"], timeout=600)
+    j = results["block_dim4096f"]
     if output == "TIMEOUT":
         return {"error": "TIMEOUT (600s)", "profile": "sim_full", "all_passed": False, "pass_count": 0, "total": 1}
 
@@ -126,13 +138,16 @@ def _run_level3_full_scale() -> dict:
         for m in re.finditer(r"\[(\d+)\] exp=([\-\d.]+) act=([\-\d.]+) diff=([\d.]+)", output)
     ]
     scale_info = {
-        "max_diff": num(r"max_diff=([\d.]+)"),
-        "rel_err_pct": num(r"rel_err=([\d.]+)%"),
+        "max_diff": j.max_diff if j.max_diff is not None else -1,
+        "rel_err_pct": j.rel_err_pct if j.rel_err_pct is not None else -1,
+        "ref_max": j.ref_max,
+        "n_compared": j.n_compared,
         "gemm_count": num(r"총 GEMM: (\d+)회", int, 0),
-        "elapsed_s": num(r"elapsed: ([\d.]+)s", float, 0),
+        "elapsed_s": num(r"elapsed: ([\d.]+)s", float, 0) or elapsed,
         "samples": samples,
         "features": {"rope": True, "causal_mask": True, "k_tiling": "K=256", "m_kernel": "M=16"},
     }
+    passed = j.passed
     return {
         "profile": "sim_full",
         "profile_desc": "Llama-3.1 8B 실스케일 (dim=4096, RoPE+CausalMask)",
@@ -145,13 +160,16 @@ def _run_level3_full_scale() -> dict:
             "fusion": "FULL_DECODER",
             "e2e_bin": "pilot_golden_block_dim4096f",
             "passed": passed,
+            "status": j.status,
             "max_diff": scale_info["max_diff"],
-            "rel_err_pct": scale_info["rel_err_pct"],
+            "rel_err_pct": j.rel_err_pct,
             "pytorch_shape": [1, 8, 4096],
-            "detail": (f"GEMM {scale_info['gemm_count']}회, RoPE+CausalMask, "
-                       f"rel_err={scale_info['rel_err_pct']:.2f}%"),
+            "detail": (f"GEMM {scale_info['gemm_count']}회, RoPE+CausalMask, 전체 {j.n_compared or 0}개 원소 비교"),
+            "judgment": j.reason,
+            "criterion": {"family": j.family, "rel_tol": j.rel_tol, "ref_floor": j.ref_floor},
+            "integrity": j.integrity,
             "elapsed_s": scale_info["elapsed_s"],
-            "data_injected": True,
+            "data_injected": False,
         }],
         "elapsed_s": scale_info["elapsed_s"],
     }
@@ -177,11 +195,14 @@ def run_level3(scale: str = DEFAULT_SCALE) -> dict:
             {"module": r.module_name, "fusion": r.fusion_group, "e2e_bin": r.e2e_bin,
              "pytorch_shape": r.pytorch_output_shape, "max_diff": r.max_diff, "passed": r.passed,
              "detail": r.detail, "elapsed_s": r.elapsed_s, "data_injected": r.data_injected,
-             "rel_err_pct": r.rel_err_pct, "judgment": r.judgment}
+             "rel_err_pct": r.rel_err_pct, "judgment": r.judgment, "status": r.status,
+             "data_source": r.data_source, "criterion": r.criterion, "integrity": r.integrity,
+             "n_compared": r.n_compared}
             for r in report.module_results
         ],
         "all_passed": report.all_passed,
         "pass_count": report.pass_count,
+        "skip_count": report.skip_count,
         "total": len(report.module_results),
         "elapsed_s": report.total_elapsed_s,
     }

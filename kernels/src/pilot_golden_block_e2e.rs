@@ -180,6 +180,7 @@ mod tests {
 
         // === 검증 ===
         let expected_f32 = bf16_to_f32(&bf16_vec_from_bin("data/block_e2e_expected.bin"));
+        rngd_tcp_kernel_dev::report_measure("block_e2e", &expected_f32, &block_out);
 
         println!("\n=== Full Block End-to-End (0.6) ===");
         println!("  RNGD: Q/K/V projection + FFN gate/up (5x gemm)");
@@ -195,6 +196,6 @@ mod tests {
         }
 
         println!("  fail={fail}/8  (multi-stage bf16+f32 tolerance)");
-        println!("PASS: Full Block End-to-End pipeline");
+        println!("DONE: block_e2e (판정은 Python)");
     }
 }

@@ -84,6 +84,7 @@ mod tests {
             .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])))
             .collect();
         let expected_f32 = bf16_to_f32_vec(&expected);
+        rngd_tcp_kernel_dev::report_measure("ffn_e2e", &expected_f32, &output);
 
         println!("\n=== FFN End-to-End (0.6) ===");
         println!("  gate/up: RNGD gemm, silu/mul/down: CPU");
@@ -99,6 +100,6 @@ mod tests {
 
         // bf16 누산 오차 허용 (여러 단계 거치므로)
         println!("  fail={fail}/{}  (multi-stage bf16 tolerance)", expected_f32.len().min(8));
-        println!("PASS: FFN End-to-End pipeline 동작 확인");
+        println!("DONE: ffn_e2e (판정은 Python)");
     }
 }

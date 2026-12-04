@@ -73,9 +73,9 @@ def cmd_verify(args) -> int:
             print(f"   실패: {c['name']} — {c.get('detail', '')}")
     print(f"Level 3 NPU 시뮬레이터 {l3.get('pass_count')}/{l3.get('total')} {_mark(l3.get('all_passed'))}")
     for c in l3.get("checks", []):
-        rel = c.get("rel_err_pct")
-        err = f"상대 오차 {rel:.4g}%" if rel is not None else f"최대 오차 {c.get('max_diff')}"
-        print(f"   {'✓' if c.get('passed') else '✗'} {c['module']:<34} {err}")
+        status = c.get("status") or ("PASS" if c.get("passed") else "FAIL")
+        mark = {"PASS": "✓", "SKIP": "–"}.get(status, "✗")
+        print(f"   {mark} {c['module']:<34} {status:4s} {c.get('judgment') or ''}")
     print("=" * 60 + f"\n소요 시간 {time.time() - started:.1f}초")
     _save(result, args.json)
     return 0 if l12.get("all_passed") and l3.get("all_passed") else 1
@@ -105,13 +105,20 @@ def cmd_convert(args) -> int:
     for line in _templates_lines(result.get("pattern_templates")):
         print(line)
     print(f"Level 1-2 수치 비교  {_mark(l12.get('passed'))} (상대 오차 {l12.get('rel_err_pct')}%)")
-    print(f"Level 3 NPU 시뮬레이터 {summary.get('passed', 0)}/{summary.get('tested', 0)} 통과")
+    print(f"Level 3 NPU 시뮬레이터 {summary.get('status', '-')}: 레이어 {summary.get('total', summary.get('tested', 0))}개 중 "
+          f"{summary.get('tested', 0)}개 시험, {summary.get('passed', 0)}개 통과, 검증 안 됨 {summary.get('skipped', 0)}개")
+    for r in (l3.get("results") or []) if isinstance(l3, dict) else []:
+        npu = r.get("npu_result")
+        if not npu:
+            print(f"   검증 안 됨: {r.get('layer')} — {r.get('reason', '')}")
+        elif not npu.get("passed"):
+            print(f"   실패: {r.get('layer')} — {npu.get('detail') or npu.get('judgments')}")
     print("=" * 60 + f"\n소요 시간 {result['elapsed_s']}초")
     _save(result, args.json)
     if getattr(args, "require_pass", False):
-        tested, passed = summary.get("tested", 0), summary.get("passed", 0)
-        if not (l12.get("passed") and tested > 0 and passed == tested):
-            print("검증을 모두 통과하지 못했습니다 (--require-pass).")
+        # 「전체 통과」만 인정: 시험하지 못한 레이어가 있으면(부분 검증) 실패 (2차 자체 점검 F-19)
+        if not (l12.get("passed") and summary.get("status") == "전체 통과"):
+            print(f"검증을 모두 통과하지 못했습니다 (--require-pass, Level 3 {summary.get('status', '-')}).")
             return 1
     return 0
 
@@ -127,7 +134,7 @@ def main() -> int:
     c.add_argument("model_file")
     c.add_argument("--json", help="전체 결과를 저장할 파일")
     c.add_argument("--require-pass", action="store_true",
-                   help="Level 1-2와 Level 3를 모두 통과하지 못하면 종료 코드 1로 끝냄 (CI·Release용)")
+                   help="Level 1-2 통과와 Level 3 「전체 통과」(모든 레이어 시험·통과)가 아니면 종료 코드 1 (CI·Release용)")
     args = ap.parse_args()
     return {"info": cmd_info, "verify": cmd_verify, "convert": cmd_convert}[args.command](args)
 
