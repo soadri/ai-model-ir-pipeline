@@ -58,7 +58,7 @@ export function normalizePreset(d, requested) {
       rows: (l3.checks || []).map((c) => ({
         name: c.module, chain: String(c.detail || "").split(". ")[0], kernel: c.e2e_bin,
         diff: c.max_diff, rel: c.rel_err_pct, judgment: c.judgment, ok: c.passed,
-        status: c.status || (c.passed ? "PASS" : "FAIL"),
+        status: c.status || (c.passed ? "PASS" : "FAIL"), testData: c.test_data,
       })),
     },
     ir: { linalg: filterDense(ir.linalg_ir_full || ir.linalg_preview), npu: ir.rngd_ir_full || filterDense(ir.rngd_preview),
@@ -199,7 +199,8 @@ function level3Card(v) {
       h("div", { class: "table-wrap" }, h("table", { class: "t" },
         h("thead", {}, h("tr", {}, h("th", {}, "모듈"), h("th", { style: "text-align:right" }, "오차"), h("th", {}, "판정"))),
         h("tbody", {}, v.l3.rows.map((r) => h("tr", { title: r.judgment || null },
-          h("td", {}, h("b", {}, r.name), h("span", { class: "small" }, r.chain), h("span", { class: "small mono" }, r.kernel)),
+          h("td", {}, h("b", {}, r.name), h("span", { class: "small" }, r.chain), h("span", { class: "small mono" }, r.kernel),
+            r.testData ? h("span", { class: "small" }, `시험 데이터: ${r.testData}`) : null),
           h("td", { class: "num" }, r.rel !== undefined && r.rel !== null ? [`상대 ${fmt.pct(r.rel)}`, h("span", { class: "small" }, `최대 ${fmt.num(r.diff)}`)] : fmt.num(r.diff)),
           h("td", {}, r.status === "SKIP" ? h("span", { class: "badge warn" }, icon("warn"), "검증 안 됨") : badge(r.ok))))))),
       h("p", { class: "small", style: "margin:10px 0 0" },

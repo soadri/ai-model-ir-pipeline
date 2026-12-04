@@ -119,6 +119,11 @@ def run_level12(scale: str = DEFAULT_SCALE) -> dict:
 
 # ── Level 3 ───────────────────────────────────────────────────────
 
+def _test_data(target: str) -> str:
+    from rngd_pipeline import registry
+    return (registry.load_judgment_targets().get(target) or {}).get("note") or ""
+
+
 def _run_level3_full_scale() -> dict:
     """sim_full: 실규모 Decoder Layer 커널 단일 실행 (판정은 다른 규모와 같은 경로)"""
     from rngd_pipeline.level3_judge import run_and_judge
@@ -168,6 +173,7 @@ def _run_level3_full_scale() -> dict:
             "judgment": j.reason,
             "criterion": {"family": j.family, "rel_tol": j.rel_tol, "ref_floor": j.ref_floor},
             "integrity": j.integrity,
+            "test_data": _test_data("block_dim4096f"),
             "elapsed_s": scale_info["elapsed_s"],
             "data_injected": False,
         }],
@@ -197,7 +203,7 @@ def run_level3(scale: str = DEFAULT_SCALE) -> dict:
              "detail": r.detail, "elapsed_s": r.elapsed_s, "data_injected": r.data_injected,
              "rel_err_pct": r.rel_err_pct, "judgment": r.judgment, "status": r.status,
              "data_source": r.data_source, "criterion": r.criterion, "integrity": r.integrity,
-             "n_compared": r.n_compared}
+             "n_compared": r.n_compared, "test_data": r.test_data}
             for r in report.module_results
         ],
         "all_passed": report.all_passed,
