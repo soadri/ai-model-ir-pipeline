@@ -80,7 +80,7 @@ PyTorch 모델 ──torch-mlir──▶ 표준 IR (linalg, arith, math, tensor)
 
 ### 4.3 `rngd.gemv`, 4.4 `rngd.dot_product`
 
-각각 `linalg.matvec`(행렬·벡터 곱)과 `linalg.dot`(1차원 벡터 내적)에서 만들어집니다. 속성은 없습니다. Llama 계열 Decoder Layer에는 나타나지 않으며, 사용자 모델에서 `torch.mv`나 1차원 `torch.matmul`을 쓰는 경우에 나타납니다.
+각각 `linalg.matvec`(행렬·벡터 곱)과 `linalg.dot`(1차원 벡터 내적)에 대응합니다. 속성은 없습니다. Llama 계열 Decoder Layer에는 나타나지 않습니다. `rngd.gemv`는 사용자 모델에서 `torch.mv`를 쓰는 경우에 나타납니다. `rngd.dot_product`는 대응 규칙만 있고, 고정한 torch-mlir 버전에서는 1차원 `torch.matmul`과 `torch.dot`이 모두 `linalg.dot`이 아닌 곱셈+축소(`linalg.generic`)로 내려가므로 현재 변환 결과에는 나타나지 않습니다(곱셈과 축소 연산으로 올바르게 변환됨).
 
 ### 4.5 `rngd.elementwise`
 
@@ -243,10 +243,12 @@ NPU 특화 IR 변환과 복합 패턴 식별이 끝난 뒤, 식별 결과와 실
 
 | 연산 계열 | 항목 | 실행 데이터 타입 | 허용 오차 |
 |:--|:--|:--|:--|
-| contraction | gemm, batch_gemm, gemv, dot_product | bf16 | 절대 오차 0.5, 상대 오차 5% 이하 |
-| elementwise | add, sub, mul, div, exp, log, sqrt, rsqrt, tanh, sin, cos, erf, pow2, sigmoid, silu, negf, gelu | f32 | 절대 오차 0.001, 상대 오차 1% 이하 (erf는 1e-4) |
-| reduce | reduce_sum, reduce_max | f32 | 절대 오차 0.001, 상대 오차 1% 이하 |
+| contraction | gemm, batch_gemm, gemv, dot_product | bf16 | 상대 오차 5% 이하 (분모 하한 0.01) |
+| elementwise | add, sub, mul, div, exp, log, sqrt, rsqrt, tanh, sin, cos, erf, pow2, sigmoid, silu, negf, gelu, relu | f32 | 상대 오차 1% 이하 (분모 하한 0.001) |
+| reduce | reduce_sum, reduce_max | f32 | 상대 오차 1% 이하 (분모 하한 0.001) |
 | layout | transpose, broadcast | f32 | 값이 정확히 같아야 함 |
+
+상대 오차는 `max_diff / max(ref_max, 분모 하한)`입니다(`max_diff`: 기대값과 실제값의 모든 원소 중 최대 오차, `ref_max`: 기대값의 최대 절댓값). v0.8.0부터 Level 3 판정은 레지스트리의 `tolerance_families` 표 하나만 기준으로 하며, 각 규칙의 `tolerance` 열은 이 표를 사람이 읽는 형태로 적은 것입니다(CI가 둘이 같은지 확인). 판정 절차는 [체험 가이드](GUIDE.md)의 「Level 3 판정 기준」을 참고하세요.
 
 레지스트리의 `status`는 커널 쪽 지원 상태입니다. 현재 26개 항목 모두 `done`(검증 완료)이며, `silu`는 아래 9절처럼 변환 단계에서 하나의 연산으로 합치지 않습니다.
 

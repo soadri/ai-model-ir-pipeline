@@ -129,7 +129,7 @@ NAMED_CONTRACTION_OPS = {
     "linalg.batch_matmul": "batch_gemm",   # confirmed: torch.bmm 실측
     "linalg.matmul": "gemm",                # confirmed: torch.matmul(2D) 실측
     "linalg.matvec": "gemv",                # confirmed: torch.mv 실측
-    "linalg.dot": "dot_product",            # confirmed: torch.matmul(1D,1D) 실측 (torch.dot 자체는 미지원)
+    "linalg.dot": "dot_product",            # 대응 규칙만 있음: 고정 torch-mlir에서는 matmul(1D,1D)·torch.dot이 linalg.generic(곱+축소)으로 내려가 생성되지 않음 (2차 자체 점검 F-01)
 }
 
 
@@ -1661,8 +1661,8 @@ if __name__ == "__main__":
             return torch.matmul(x, y)
 
     class DotProduct(torch.nn.Module):
-        # torch.dot(aten.dot)은 이 torch_mlir 버전에서 미지원 확인됨.
-        # torch.matmul(1D, 1D)은 내적과 동일 시맨틱이며 linalg.dot으로 lowering됨 (실측 확인).
+        # 고정한 torch-mlir 버전에서 torch.matmul(1D, 1D)은 linalg.dot이 아니라 linalg.generic(곱+축소)으로
+        # 내려간다 (2차 자체 점검 F-01, 이전 주석의 「linalg.dot으로 lowering」은 개발 초기 버전 기준).
         def forward(self, x, y):
             return torch.matmul(x, y)
 
