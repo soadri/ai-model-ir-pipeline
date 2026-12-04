@@ -42,11 +42,9 @@ mod tests {
             println!("  [{i}]: expected={:?} actual={:?}", expected[i], actual[i]);
         }
 
-        for (idx, (&e, &a)) in expected.iter().zip(&actual).enumerate() {
-            let diff = (f32::from(a) - f32::from(e)).abs();
-            let tol = (0.05 * f32::from(e).abs()).max(1.0);
-            assert!(diff <= tol, "mismatch at idx={idx}: expected {e:?}, actual {a:?}, diff={diff}");
-        }
-        println!("PASS: {} values matched", actual.len());
+        let e32: Vec<f32> = expected.iter().map(|&v| f32::from(v)).collect();
+        let a32: Vec<f32> = actual.iter().map(|&v| f32::from(v)).collect();
+        rngd_tcp_kernel_dev::report_measure("gemm", &e32, &a32);
+        println!("DONE: gemm {} values (판정은 Python)", actual.len());
     }
 }

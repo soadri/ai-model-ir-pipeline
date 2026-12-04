@@ -1,202 +1,141 @@
 """
-tolerance_policy.py — RNGD NPU 연산 정합성 오차 허용 기준 정책
+tolerance_policy.py — Level 3 판정 (v0.8.0부터 판정은 이 모듈 한 곳에서만 한다)
 
-설계 근거:
-  bf16 (bfloat16): 1 sign + 8 exponent + 7 mantissa
-  유효 자릿수 ~3자리, 상대 오차 ~0.8~1.2%
+2차 자체 점검(2026. 12.)의 F-06·F-10·F-11·F-14 조치로 판정 구조를 다음 원칙에 맞춰 다시 만들었다.
 
-  bf16 ULP (Unit in the Last Place):
-    값 1.0 부근 → ULP ≈ 0.0078
-    값 10.0 부근 → ULP ≈ 0.125
-    값 100.0 부근 → ULP ≈ 1.0
+  단일 판정     커널은 통과·실패를 판정하지 않고 측정값(`RNGD_MEASURE {json}` 한 줄)만 출력한다.
+                판정은 이 모듈의 judge()가 하고, 기준은 변환 규칙 레지스트리의 tolerance_families
+                표에서만 읽는다(registry.load_tolerance_families). 코드에 허용 오차 상수를 두지 않는다.
+  엄격한 쪽     통과 조건은 하나다: max_diff / max(ref_max, ref_floor) <= rel_tol.
+                ref_floor는 기준 최대값이 0에 가까울 때만 작용하는 분모 하한이며, 절대·상대 중
+                하나만 만족하면 통과하는 방식(OR)이나 규모별 배율(v06_scale 등)은 두지 않는다.
+  실패 기본값   측정값이 없거나, 비교 원소 수가 기대값·실제값과 다르거나, NaN·Inf가 있거나,
+                판정 기준을 찾지 못하거나, 기준 데이터 체크섬이 다르면 실패로 판정한다.
+  판정 근거     결과마다 기준의 출처(계열, rel_tol, ref_floor)와 측정값을 함께 남긴다.
 
-  오차 누적 모델:
-    단일 bf16 변환: max 0.5 ULP
-    N번 누적 연산(행렬곱 등): ~sqrt(N) * ULP
-    체인 연결 M단계: 각 단계 오차가 독립이면 ~sqrt(M) 배 증가
-
-정책 원칙:
-  1. 절대 오차와 상대 오차 중 큰 쪽을 기준으로 판단 (max 방식)
-  2. 연산 카테고리별 기준을 설정하고, 체인 깊이에 따라 보정
-  3. 프로파일(dim 크기)에 따라 스케일 보정 가능
+ref_max는 커널이 기대값(기준 데이터) 전체에서 계산한 최대 절댓값이다. 실제값이 틀려도 분모가
+따라 커지지 않으며, 기대값 자체는 실행 전 체크섬으로 확인한다(data_integrity).
 """
+from __future__ import annotations
+
+import json
+import math
+import re
+from dataclasses import asdict, dataclass, field
+
+MEASURE_RE = re.compile(r"^RNGD_MEASURE (\{.*\})\s*$", re.M)
 
 
-# ══════════════════════════════════════════════════════════════════
-# 연산 카테고리별 허용 기준
-# ══════════════════════════════════════════════════════════════════
+@dataclass
+class Judgment:
+    target: str
+    passed: bool
+    status: str                     # PASS | FAIL | SKIP
+    reason: str
+    family: str | None = None
+    rel_tol: float | None = None
+    ref_floor: float | None = None
+    max_diff: float | None = None
+    ref_max: float | None = None
+    rel_err_pct: float | None = None
+    n_compared: int | None = None
+    integrity: dict | None = None   # 기준 데이터 체크섬 확인 결과
+    extra: dict = field(default_factory=dict)
 
-TOLERANCE_POLICY = {
-    # ── 카테고리 A: Elementwise (단항/이항) ──
-    # bf16 변환 1~2회, 오차 최소
-    # 근거: 값 범위 ~1.0, ULP ≈ 0.008, 변환 1회 → max 0.004
-    "elementwise": {
-        "abs_tol": 1e-3,       # 절대 오차 허용
-        "rel_tol": 0.01,       # 상대 오차 1%
-        "desc": "단일 bf16 변환 오차 범위. RMSNorm 내부 op, SiLU 등.",
-    },
-
-    # ── 카테고리 B: Contraction (행렬곱) ──
-    # K차원 누적 덧셈 → sqrt(K) * ULP
-    # 근거: K=16일 때 sqrt(16)=4, ULP≈0.008 → ~0.032
-    #       K=8일 때 sqrt(8)≈2.8, ULP≈0.125(값 10 부근) → ~0.35
-    "contraction": {
-        "abs_tol": 0.5,        # 절대 오차 허용
-        "rel_tol": 0.05,       # 상대 오차 5%
-        "desc": "행렬곱 누적 오차. K차원 크기에 비례하여 증가.",
-    },
-
-    # ── 카테고리 C: Reduce ──
-    # 트리 구조 4단계 → bf16 변환 4회
-    # 근거: 각 단계 ULP 오차 누적, 하지만 f32로 실행하면 정확
-    "reduce": {
-        "abs_tol": 1e-3,
-        "rel_tol": 0.01,
-        "desc": "reduce_sum/max. 트리 구조 우회 시 f32 정밀도 유지.",
-    },
-
-    # ── 카테고리 D: Layout ──
-    # 데이터 이동만, 계산 없음 → 오차 0
-    "layout": {
-        "abs_tol": 0.0,
-        "rel_tol": 0.0,
-        "desc": "transpose, broadcast. 오차 없어야 함.",
-    },
-}
+    def to_dict(self) -> dict:
+        return asdict(self)
 
 
-# ══════════════════════════════════════════════════════════════════
-# 모듈별 허용 기준 (체인 깊이 반영)
-# ══════════════════════════════════════════════════════════════════
-
-MODULE_TOLERANCE = {
-    # RMSNorm: elementwise 6단계 체인, 값 범위 ~1.0
-    # 근거: pow2→reduce→div→add→rsqrt→mul, 각 단계 ~1e-4 오차
-    #       체인 6단계 → sqrt(6) ≈ 2.4배 → ~2.4e-4
-    "RMSNORM": {
-        "abs_tol": 1e-3,
-        "rel_tol": 0.01,
-        "chain_depth": 6,
-        "desc": "Elementwise 6단계. bf16 변환 최소.",
-    },
-
-    # FFN: gemm 3회 + elementwise 3회, 값 범위 ~10
-    # 근거: gate(gemm) → SiLU → up(gemm) → mul → down(gemm)
-    #       gemm 3회 각 ~0.03, 체인 → ~sqrt(3)*0.03 ≈ 0.05
-    #       실측: 0.00093 (f32 경로가 많아서 이론보다 양호)
-    "FFN": {
-        "abs_tol": 0.01,
-        "rel_tol": 0.05,
-        "chain_depth": 6,
-        "desc": "Gemm 3회 + Elementwise. SiLU는 f32로 실행.",
-    },
-
-    # Attention: gemm 4회 + 패딩, 값 범위 ~100
-    # 근거: QKV(gemm 3) → scores(gemm) → AV(gemm) → O(gemm)
-    #       gemm 4~6회, 각 단계 bf16 변환 + 값 범위 확장
-    #       실측: 0.099 (bf16 누적 + 패딩 구조 영향)
-    "ATTENTION": {
-        "abs_tol": 0.5,
-        "rel_tol": 0.05,
-        "chain_depth": 10,
-        "desc": "Gemm 4+회 체인. bf16 누적 오차 + 패딩 구조.",
-    },
-
-    # Full Block: 전체 Decoder Layer
-    # 근거: RMSNorm + Attention + residual + RMSNorm + FFN + residual
-    #       가장 깊은 체인, 모든 오차 누적
-    #       실측: 0.1172
-    "FULL_BLOCK": {
-        "abs_tol": 1.0,
-        "rel_tol": 0.05,
-        "chain_depth": 20,
-        "desc": "전체 Decoder Layer 체인. 모든 모듈 오차 누적.",
-    },
-}
+def parse_measures(log: str) -> dict[str, dict]:
+    """커널 출력에서 측정값 줄을 모두 읽는다. 같은 이름이 두 번 나오면 그 이름은 무효(None)로 둔다."""
+    found: dict[str, dict | None] = {}
+    for m in MEASURE_RE.finditer(log or ""):
+        try:
+            d = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            continue
+        name = d.get("name")
+        if not isinstance(name, str):
+            continue
+        found[name] = None if name in found else d
+    return found
 
 
-# ══════════════════════════════════════════════════════════════════
-# 스케일 보정 (프로파일별)
-# ══════════════════════════════════════════════════════════════════
-
-SCALE_FACTOR = {
-    # dim이 커지면 행렬곱의 K차원이 커져서 오차 증가
-    # 보정: sqrt(dim / base_dim)
-    "sim_small": {"dim": 16, "factor": 1.0},       # 기준
-    "sim_mid":   {"dim": 64, "factor": 2.0},       # sqrt(64/16) = 2
-    "llama_8b":  {"dim": 4096, "factor": 16.0},    # sqrt(4096/16) = 16
-    "v06_scale": {"dim": 512, "factor": 5.7},      # sqrt(512/16) ≈ 5.7, 0.6 커널 스케일
-}
+def criterion(target: str) -> tuple[dict | None, dict | None]:
+    """측정 이름 → (판정 대상 정보, 계열 기준). 레지스트리에 없으면 None"""
+    from . import registry
+    t = registry.load_judgment_targets().get(target)
+    if not t:
+        return None, None
+    return t, registry.load_tolerance_families().get(t["family"])
 
 
-def get_module_tolerance(module_name, profile="sim_small"):
-    """모듈별 + 프로파일별 허용 오차 반환"""
-    mod = MODULE_TOLERANCE.get(module_name, MODULE_TOLERANCE["FULL_BLOCK"])
-    scale = SCALE_FACTOR.get(profile, SCALE_FACTOR["sim_small"])
+def judge(target: str, measure: dict | None) -> Judgment:
+    """측정값 하나를 레지스트리 기준으로 판정한다 (실패 기본값)."""
+    t, fam = criterion(target)
+    if t is None or fam is None:
+        return Judgment(target, False, "FAIL", f"판정 기준 없음: 레지스트리에 '{target}' 대상 또는 계열 기준이 없음")
+    base = dict(family=t["family"], rel_tol=fam["rel_tol"], ref_floor=fam["ref_floor"])
+    if not measure:
+        return Judgment(target, False, "FAIL", "측정값 없음: 커널 출력에서 RNGD_MEASURE를 찾지 못함(또는 중복)", **base)
+    try:
+        n_e, n_a, n_c = int(measure["n_expected"]), int(measure["n_actual"]), int(measure["n_compared"])
+        nonfinite = int(measure["nonfinite"])
+        max_diff, ref_max = float(measure["max_diff"]), float(measure["ref_max"])
+    except (KeyError, TypeError, ValueError) as e:
+        return Judgment(target, False, "FAIL", f"측정값 형식 오류: {e}", **base)
+    base.update(max_diff=max_diff, ref_max=ref_max, n_compared=n_c)
+    if n_c == 0 or n_e != n_a or n_c != n_e:
+        return Judgment(target, False, "FAIL",
+                        f"비교 원소 수 불일치: 기대값 {n_e}개, 실제값 {n_a}개, 비교 {n_c}개", **base)
+    if nonfinite:
+        return Judgment(target, False, "FAIL", f"NaN·Inf {nonfinite}개", **base)
+    if not (math.isfinite(max_diff) and math.isfinite(ref_max)):
+        return Judgment(target, False, "FAIL", "측정값이 유한하지 않음", **base)
 
-    return {
-        "abs_tol": mod["abs_tol"] * scale["factor"],
-        "rel_tol": mod["rel_tol"],  # 상대 오차는 스케일 무관
-        "desc": mod["desc"],
-        "profile": profile,
-        "scale_factor": scale["factor"],
-    }
-
-
-def check_tolerance(module_name, max_diff, ref_max_val=1.0, profile="sim_small"):
-    """오차 기준 판정
-
-    Args:
-        module_name: RMSNORM, FFN, ATTENTION, FULL_BLOCK
-        max_diff: 측정된 최대 절대 오차
-        ref_max_val: PyTorch 기준 출력의 최대 절대값
-        profile: 검증 프로파일
-
-    Returns:
-        (passed, reason)
-    """
-    tol = get_module_tolerance(module_name, profile)
-    abs_ok = max_diff <= tol["abs_tol"]
-    rel_diff = max_diff / max(abs(ref_max_val), 1e-10)
-    rel_ok = rel_diff <= tol["rel_tol"]
-
-    passed = abs_ok or rel_ok  # 둘 중 하나만 만족하면 PASS
-
-    if passed:
-        reason = "abs_diff={:.6f} <= {:.4f} (abs_tol)".format(max_diff, tol["abs_tol"])
-        if not abs_ok:
-            reason = "rel_diff={:.4f}% <= {:.1f}% (rel_tol)".format(rel_diff*100, tol["rel_tol"]*100)
+    rel_tol, floor = fam["rel_tol"], fam["ref_floor"]
+    denom = max(abs(ref_max), floor)
+    if denom == 0:
+        rel = 0.0 if max_diff == 0 else math.inf
     else:
-        reason = "FAIL: abs_diff={:.6f} > {:.4f} AND rel_diff={:.4f}% > {:.1f}%".format(
-            max_diff, tol["abs_tol"], rel_diff*100, tol["rel_tol"]*100)
+        rel = max_diff / denom
+    passed = rel <= rel_tol
+    rel_pct = round(rel * 100, 4) if math.isfinite(rel) else None
+    floor_note = f" (분모 하한 {floor:g} 적용)" if abs(ref_max) < floor else ""
+    if rel_tol == 0:
+        reason = f"오차 {max_diff:.6g} {'= 0' if passed else '≠ 0'} (기준: 오차 0, {t['family']})"
+    else:
+        reason = (f"상대 오차 {rel * 100:.4g}% {'≤' if passed else '>'} {rel_tol * 100:g}% "
+                  f"({t['family']}, 최대 오차 {max_diff:.6g} / 기준 최대값 {ref_max:.6g}{floor_note}, "
+                  f"전체 {n_c}개 원소)")
+    return Judgment(target, passed, "PASS" if passed else "FAIL", reason, rel_err_pct=rel_pct, **base)
 
-    return passed, reason
+
+def judge_kernel_output(target: str, kernel_ok: bool, log: str, integrity: dict | None = None) -> Judgment:
+    """커널 실행 결과 전체를 판정한다: 체크섬 → 실행 성공 → 측정값 → 기준."""
+    if integrity is not None and not integrity.get("ok", False):
+        t, fam = criterion(target)
+        j = Judgment(target, False, "FAIL", f"기준 데이터 확인 실패: {integrity.get('reason')}",
+                     family=(t or {}).get("family"), integrity=integrity)
+        return j
+    if not kernel_ok:
+        j = judge(target, None)
+        j.passed, j.status = False, "FAIL"
+        j.reason = "커널 실행 실패 (빌드·실행 오류 또는 시간 초과)"
+        j.integrity = integrity
+        return j
+    j = judge(target, parse_measures(log).get(target))
+    j.integrity = integrity
+    return j
+
+
+def describe_policy() -> list[dict]:
+    """화면·문서용 판정 기준 목록"""
+    from . import registry
+    return [{"family": k, **v, "display": registry.format_tolerance(k)}
+            for k, v in registry.load_tolerance_families().items()]
 
 
 if __name__ == "__main__":
-    print("=== 오차 허용 기준 정책 ===\n")
-
-    print("연산 카테고리별:")
-    for cat, tol in TOLERANCE_POLICY.items():
-        print(f"  {cat:15s} abs<={tol['abs_tol']}, rel<={tol['rel_tol']*100}% — {tol['desc']}")
-
-    print("\n모듈별 (sim_small 기준):")
-    for mod, tol in MODULE_TOLERANCE.items():
-        print(f"  {mod:15s} abs<={tol['abs_tol']}, rel<={tol['rel_tol']*100}% — {tol['desc']}")
-
-    print("\n스케일 보정:")
-    for name, s in SCALE_FACTOR.items():
-        print(f"  {name:12s} dim={s['dim']:>5d}, factor={s['factor']}x")
-
-    # 실측값 판정
-    print("\n=== 실측값 판정 (sim_small) ===\n")
-    tests = [
-        ("RMSNORM",    1.4e-05, 1.0),
-        ("FFN",        0.00093, 10.0),
-        ("ATTENTION",  0.099,   100.0),
-        ("FULL_BLOCK", 0.1172,  100.0),
-    ]
-    for mod, diff, ref_max in tests:
-        passed, reason = check_tolerance(mod, diff, ref_max)
-        icon = "✅" if passed else "❌"
-        print(f"  {icon} {mod:15s} max_diff={diff:<12.6f} {reason}")
+    for row in describe_policy():
+        print(f"  {row['family']:12s} {row['display']:40s} {row['basis']}")

@@ -273,6 +273,7 @@ mod tests {
 
         // 검증
         let expected = load_tiles("block_dim4096f_expected", seq, dim, kt);
+        rngd_tcp_kernel_dev::report_measure("block_dim4096f", &expected[..seq * dim], &output[..seq * dim]);
         let elapsed = t0.elapsed().as_secs_f64();
         let mut max_diff: f32 = 0.0; let mut ref_max: f32 = 0.0;
         for i in 0..seq*dim {
@@ -288,9 +289,6 @@ mod tests {
         println!("  max_diff={:.6}  ref_max={:.4}  rel_err={:.2}%", max_diff, ref_max, rel_err);
         for i in 0..8 { println!("  [{}] exp={:.6} act={:.6} diff={:.6}",
             i, expected[i], output[i], (expected[i]-output[i]).abs()); }
-        let tol = (ref_max*0.15).max(0.5);
-        let pass = max_diff <= tol;
-        println!("  tol={:.4} → {}", tol, if pass {"PASS"} else {"FAIL"});
-        assert!(pass, "FAIL: max_diff={max_diff} > tol={tol}");
+        println!("DONE: block_dim4096f (판정은 Python)");
     }
 }

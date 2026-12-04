@@ -118,6 +118,7 @@ mod tests {
 
         // 검증
         let expected_f32 = bf16_to_f32_vec(&bf16_vec_from_bin("data/attn_e2e_expected.bin"));
+        rngd_tcp_kernel_dev::report_measure("attn_e2e", &expected_f32, &output);
 
         println!("\n=== Attention End-to-End (0.6) ===");
         println!("  Q/K/V projection: RNGD gemm");
@@ -133,6 +134,6 @@ mod tests {
         }
 
         println!("  fail={fail}/8  (multi-stage bf16+f32 tolerance)");
-        println!("PASS: Attention End-to-End pipeline");
+        println!("DONE: attn_e2e (판정은 Python)");
     }
 }

@@ -65,6 +65,7 @@ mod tests {
         println!("Step 4 x_norm[0:4]: {:?}", &x_norm[..4]);
 
         // 검증
+        rngd_tcp_kernel_dev::report_measure("rmsnorm_e2e", &expected[..A::SIZE], &x_norm[..A::SIZE]);
         println!("\n=== RMSNorm End-to-End (0.6) ===");
         for i in 0..A::SIZE {
             println!("  [{i:2}] PyTorch={:8.4}  RNGD={:8.4}  diff={:.6}",
@@ -77,7 +78,7 @@ mod tests {
             let tol = (expected[i].abs() * 0.02_f32).max(1e-4_f32);
             if (expected[i] - x_norm[i]).abs() > tol { fail += 1; }
         }
-        assert!(fail == 0, "RMSNorm e2e mismatch: {fail}/{}", A::SIZE);
-        println!("PASS: RMSNorm End-to-End");
+        println!("  fail={fail}/{} (참고, 판정은 Python)", A::SIZE);
+        println!("DONE: rmsnorm_e2e");
     }
 }

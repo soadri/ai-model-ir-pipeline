@@ -19,9 +19,20 @@ from . import config
 DB_PATH = config.REGISTRY_DB
 
 
+def _sql_digest() -> str:
+    import hashlib
+    return hashlib.sha256(config.REGISTRY_SQL.read_bytes()).hexdigest()
+
+
 def build_db(force: bool = False) -> Path:
-    """SQL 덤프(registry/rngd_registry.sql)로부터 레지스트리 DB를 생성한다."""
-    if DB_PATH.exists() and not force:
+    """SQL 덤프(registry/rngd_registry.sql)로부터 레지스트리 DB를 생성한다.
+
+    SQL 파일이 바뀌면(판정 기준 변경 포함) 다음 접근 때 DB를 다시 만든다. 이전에는 DB가 한 번
+    만들어지면 SQL을 고쳐도 반영되지 않아, 화면과 판정이 서로 다른 기준을 볼 수 있었다.
+    """
+    digest = _sql_digest()
+    stamp = DB_PATH.with_suffix(".db.sha256")
+    if DB_PATH.exists() and not force and stamp.exists() and stamp.read_text().strip() == digest:
         return DB_PATH
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp = DB_PATH.with_suffix(".db.tmp")
@@ -33,6 +44,9 @@ def build_db(force: bool = False) -> Path:
     finally:
         con.close()
     tmp.replace(DB_PATH)
+    stamp.write_text(digest)
+    for fn in (load_op_mappings, load_tolerances, load_tolerance_families, load_judgment_targets):
+        fn.cache_clear()
     return DB_PATH
 
 
@@ -96,11 +110,40 @@ def load_op_mappings() -> dict:
 
 @lru_cache(maxsize=1)
 def load_tolerances() -> dict[str, str]:
-    """op_name → tolerance 문자열 매핑. 검증 로직에서 사용."""
+    """op_name → 허용 오차 표시 문자열 (화면 표시용). 판정에는 load_tolerance_families()를 쓴다."""
     con = _con()
     rows = con.execute("SELECT op_name, tolerance FROM ops").fetchall()
     con.close()
     return {r["op_name"]: r["tolerance"] for r in rows}
+
+
+@lru_cache(maxsize=1)
+def load_tolerance_families() -> dict[str, dict]:
+    """연산 계열 → 판정 기준 {rel_tol, ref_floor, basis}. Level 3 판정의 유일한 기준 출처."""
+    con = _con()
+    rows = con.execute("SELECT family, rel_tol, ref_floor, basis FROM tolerance_families").fetchall()
+    con.close()
+    return {r["family"]: {"rel_tol": float(r["rel_tol"]), "ref_floor": float(r["ref_floor"]),
+                          "basis": r["basis"]} for r in rows}
+
+
+@lru_cache(maxsize=1)
+def load_judgment_targets() -> dict[str, dict]:
+    """커널 측정 이름 → {module, family, kernel_bin, data_globs, note}"""
+    con = _con()
+    rows = con.execute("SELECT target, module, family, kernel_bin, data_globs, note FROM judgment_targets").fetchall()
+    con.close()
+    return {r["target"]: {"module": r["module"], "family": r["family"], "kernel_bin": r["kernel_bin"],
+                          "data_globs": [g.strip() for g in (r["data_globs"] or "").split(",") if g.strip()],
+                          "note": r["note"]} for r in rows}
+
+
+def format_tolerance(family: str) -> str:
+    """판정 기준을 화면·레지스트리 표시 문자열로 (ops.tolerance와 같아야 함)"""
+    f = load_tolerance_families()[family]
+    if f["rel_tol"] == 0:
+        return f"오차 0 ({family})"
+    return f"rel<={f['rel_tol'] * 100:g}%, 분모 하한 {f['ref_floor']:g} ({family})"
 
 
 # ──────────────────────────────────────────────────────────────────────────────

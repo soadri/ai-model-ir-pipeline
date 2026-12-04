@@ -2464,6 +2464,22 @@ MARKER_KINDS = {
 }
 
 
+def conversion_coverage(report: dict) -> tuple[float, int, int]:
+    """변환 커버리지 — 모든 경로(기본 모델 Level 1-2, Level 3, 사용자 모델)가 이 함수 하나를 쓴다.
+
+    커버리지 = 변환된 연산 / (변환된 연산 + CPU 대체 연산 + 미분류 연산 중 계산 연산)
+      - 변환된 연산: NPU 특화 IR(rngd.*)로 바뀐 연산 (mark_remaining의 CONVERTED)
+      - 계산 연산이 아닌 것(데이터 형태 변환, 인접 연산에 흡수된 연산, 모듈 구조 요소)은 분모에서 뺀다
+      - 미분류 중에서는 계산 본문이 있는 linalg.generic만 분모에 넣는다
+    (2차 자체 점검 F-23: 이전에는 사용자 모델 경로만 미분류 전체를 분모에 넣었음)
+    Returns: (커버리지 %, 분자, 분모)
+    """
+    converted = len(report.get("CONVERTED", []))
+    unknown_compute = sum(1 for n, _ in report.get("UNKNOWN", []) if "linalg.generic" in n)
+    denom = converted + len(report.get("CPU_FALLBACK", [])) + unknown_compute
+    return (converted / denom * 100 if denom else 0.0), converted, denom
+
+
 def mark_remaining(module: Module) -> dict:
     """rewrite_to_rngd() 이후 잔류 op들을 분류하여 마커를 부여한다.
     반환: {marker_kind: [(op_name, reason)]} 딕셔너리"""

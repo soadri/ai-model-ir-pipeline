@@ -58,6 +58,7 @@ export function normalizePreset(d, requested) {
       rows: (l3.checks || []).map((c) => ({
         name: c.module, chain: String(c.detail || "").split(". ")[0], kernel: c.e2e_bin,
         diff: c.max_diff, rel: c.rel_err_pct, judgment: c.judgment, ok: c.passed,
+        status: c.status || (c.passed ? "PASS" : "FAIL"),
       })),
     },
     ir: { linalg: filterDense(ir.linalg_ir_full || ir.linalg_preview), npu: ir.rngd_ir_full || filterDense(ir.rngd_preview),
@@ -80,12 +81,13 @@ export function normalizeCustom(d) {
     unsupported: d.unsupported || [],
     l12custom: l12,
     l3: {
-      pass: s.passed ?? 0, total: s.tested ?? 0, ok: s.all_passed, error: l3.error,
+      pass: s.passed ?? 0, total: s.total ?? s.tested ?? 0, ok: s.all_passed, error: l3.error, status: s.status,
       layers: (l3.results || []).map((r) => ({
         name: r.layer, shape: r.type ? `${r.type} (${r.shape || ""})` : r.shape,
         kind: (r.op_type || "").replace(/^.*\((.*)\)$/, "$1"), strategy: r.strategy, reason: r.reason,
         ok: r.npu_result?.passed, detail: r.npu_result?.detail, tiling: r.npu_result?.tiling_metrics,
         tests: r.npu_result?.test_results,
+        judgment: r.npu_result ? (r.npu_result.judgment || Object.values(r.npu_result.judgments || {}).join(" / ")) : r.reason,
       })),
     },
     refs: d.npu_ref,
@@ -189,7 +191,7 @@ function level12Card(v) {
 
 function level3Card(v) {
   const head = h("header", {}, h("h3", {}, "Level 3", h("small", {}, "NPU 시뮬레이터(Functional) 연산 정합성")),
-    badge(v.l3.ok, `${v.l3.pass} / ${v.l3.total} 통과`));
+    badge(v.l3.ok, `${v.l3.pass} / ${v.l3.total} 통과`, v.l3.status ? `${v.l3.status} (${v.l3.pass} / ${v.l3.total})` : "실패"));
   if (v.l3.error) return h("div", { class: "card" }, head, h("div", { class: "error" }, v.l3.error));
 
   if (v.kind === "preset") {
@@ -199,9 +201,9 @@ function level3Card(v) {
         h("tbody", {}, v.l3.rows.map((r) => h("tr", { title: r.judgment || null },
           h("td", {}, h("b", {}, r.name), h("span", { class: "small" }, r.chain), h("span", { class: "small mono" }, r.kernel)),
           h("td", { class: "num" }, r.rel !== undefined && r.rel !== null ? [`상대 ${fmt.pct(r.rel)}`, h("span", { class: "small" }, `최대 ${fmt.num(r.diff)}`)] : fmt.num(r.diff)),
-          h("td", {}, badge(r.ok))))))),
+          h("td", {}, r.status === "SKIP" ? h("span", { class: "badge warn" }, icon("warn"), "검증 안 됨") : badge(r.ok))))))),
       h("p", { class: "small", style: "margin:10px 0 0" },
-        "오차는 연산 계열별 허용 기준(상대 오차 elementwise 1%, contraction 5%)으로 판정합니다. 행렬 곱 모듈은 출력값 규모가 커서 절대 오차가 크게 보일 수 있습니다."));
+        "변환 규칙 레지스트리의 계열별 기준(상대 오차 elementwise 1%, contraction 5%)으로, 기대값 전체 원소의 최대 오차를 기대값 최대 절댓값으로 나눈 값을 판정합니다. 커널 실행 전 기준 데이터 체크섬을 확인하며, 커널이 없는 모듈은 통과로 세지 않습니다. 행 위에 마우스를 올리면 판정 근거가 보입니다."));
   }
 
   return h("div", { class: "card" }, head,
@@ -210,8 +212,9 @@ function level3Card(v) {
       h("tbody", {}, v.l3.layers.map((r) => h("tr", {},
         h("td", {}, h("b", {}, r.name), h("span", { class: "small" }, r.shape), r.kind ? h("span", { class: "small mono" }, r.kind) : null),
         h("td", {}, STRATEGY[r.strategy] || "그대로 실행", r.reason ? h("span", { class: "small" }, r.reason) : null,
-          r.tiling?.accumulation ? h("span", { class: "small" }, `누적 상대 오차 ${fmt.pct(r.tiling.accumulation.rel_err_pct)}`) : null),
-        h("td", {}, badge(r.ok))))))),
+          r.tiling?.accumulation ? h("span", { class: "small" }, `누적 상대 오차 ${fmt.pct(r.tiling.accumulation.rel_err_pct)} (CPU 추정)`) : null),
+        h("td", { title: r.judgment || null }, r.ok === undefined || r.ok === null
+          ? h("span", { class: "badge warn" }, icon("warn"), "검증 안 됨") : badge(r.ok))))))),
     v.l3.layers.length ? null : h("p", { class: "hint" }, "시뮬레이터로 검증할 수 있는 레이어(Linear, Norm, SiLU)가 없습니다."));
 }
 

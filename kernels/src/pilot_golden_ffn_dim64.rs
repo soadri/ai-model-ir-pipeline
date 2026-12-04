@@ -129,6 +129,7 @@ mod tests {
 
         // === 검증 ===
         let exp_f32 = bf16_to_f32(&bf16_vec_from_bin("data/ffn_dim64_expected.bin"));
+        rngd_tcp_kernel_dev::report_measure("ffn_dim64", &exp_f32, &down_acc);
 
         println!("\n=== FFN dim64 2D Tiling (0.6) ===");
         println!("  RNGD gemm: gate(2) + up(2) + down(8) = 12 calls");
@@ -143,6 +144,6 @@ mod tests {
         }
 
         println!("  fail={fail}/8  (multi-stage tiling tolerance)");
-        println!("PASS: FFN dim64 tiling pipeline");
+        println!("DONE: ffn_dim64 (판정은 Python)");
     }
 }

@@ -49,7 +49,7 @@ RUN python3 /tmp/collect_kernels.py /tmp/cargo-build.json /out
 # 빌드 확인: 체험 데이터를 넣고 커널 하나를 실제로 실행
 COPY kernels/data ./data
 RUN out=$(LD_LIBRARY_PATH=/out/lib /out/bin/pilot_golden_ffn_e2e --nocapture 2>&1); \
-    echo "$out" | tail -5; echo "$out" | grep -q "test result: ok"
+    echo "$out" | tail -5; echo "$out" | grep -q "test result: ok"; echo "$out" | grep -q "^RNGD_MEASURE "
 
 # ─────────────────────────────────────────────────────────────────
 # wheel 받기: Release에서 내려받으며 체크섬이 다르면 빌드가 실패합니다
@@ -93,6 +93,7 @@ COPY rngd_pipeline/ ./rngd_pipeline/
 COPY server/ ./server/
 COPY web/ ./web/
 COPY registry/ ./registry/
+COPY tests/ ./tests/
 COPY LICENSE NOTICE ./
 
 # 일반 사용자 권한으로 실행. 커널 입력 데이터 주입과 실행 이력 저장 위치만 쓰기 허용

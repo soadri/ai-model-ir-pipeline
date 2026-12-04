@@ -1,5 +1,4 @@
 """검증 API — 기본 모델 통합 검증, 캐시 조회, 사용자 모델 변환."""
-import time
 
 from fastapi import APIRouter, Body, Request
 from fastapi.concurrency import run_in_threadpool
@@ -40,20 +39,13 @@ def cached_result(scale: str = preset_verify.DEFAULT_SCALE):
 
 
 def _custom_convert(code: str) -> dict:
-    started = time.time()
-    try:
-        model, x = custom_convert.prepare(code)
-    except custom_convert.InputError as e:
-        return {"error": str(e)}
-    except Exception as e:  # noqa: BLE001 — 사용자 코드 실행 오류
-        return {"error": f"{type(e).__name__}: {e}"}
-
+    # 실행 잠금을 먼저 잡고, 사용자 코드는 별도 프로세스에서 시간 제한을 두고 실행 (2차 자체 점검 F-20)
+    if not custom_convert.enabled():
+        return {"error": "이 서버에서는 사용자 코드 실행이 꺼져 있습니다."}
     if not RUN_LOCK.acquire(blocking=False):
         return BUSY
     try:
-        return custom_convert.analyze(model, x, code, started)
-    except Exception as e:  # noqa: BLE001
-        return {"error": f"{type(e).__name__}: {e}"}
+        return custom_convert.run_isolated(code)
     finally:
         RUN_LOCK.release()
 

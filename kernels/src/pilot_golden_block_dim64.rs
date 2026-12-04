@@ -241,6 +241,8 @@ mod tests {
 
         // ── 검증 ──
         let expected_all = bf16_to_f32(&bf16_vec_from_bin("data/block_dim64_expected.bin"));
+        // dim = 64이므로 기대값 [512, 64]의 앞 seq 행이 출력 [seq, dim]과 같은 배치
+        rngd_tcp_kernel_dev::report_measure("block_dim64", &expected_all[..seq * dim], &output[..seq * dim]);
 
         let elapsed = t0.elapsed().as_secs_f64();
         println!("\n=== Block dim64 Full E2E ===");
@@ -277,10 +279,6 @@ mod tests {
             println!("  [{}] expected={:.6}  actual={:.6}  diff={:.6}", i, exp, act, (exp-act).abs());
         }
 
-        let tol = (ref_max * 0.15).max(0.5);
-        let pass = max_diff <= tol;
-        println!("  tol={:.4} → {}", tol, if pass { "PASS" } else { "FAIL" });
-        println!("PASS: block_dim64 max_diff={:.6}", max_diff);
-        assert!(pass, "block_dim64 FAIL: max_diff={max_diff} > tol={tol}");
+        println!("DONE: block_dim64 (판정은 Python)");
     }
 }

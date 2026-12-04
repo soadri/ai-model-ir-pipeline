@@ -36,6 +36,8 @@ jobs:
       - name: 체험 데이터 체크섬
         working-directory: kernels/data
         run: sha256sum -c --quiet SHA256SUMS && echo "체험 데이터 $(ls *.bin | wc -l)개 일치"
+      - name: 판정 구조 불변식 (기준 단일 출처, 문서 일치, 커널 무판정, 실패 기본값, 체크섬)
+        run: python tests/invariants.py | tee -a "$GITHUB_STEP_SUMMARY"
 
   image:
     name: 이미지 빌드와 검증
@@ -111,6 +113,35 @@ jobs:
           PY
           docker run --rm -v "$PWD/out:/out" ai-model-ir-pipeline:ci \
             python -m server.cli convert /out/reglu_ffn.py --json /out/convert-reglu-ffn.json --require-pass
+      - name: 회귀 시험 (혼동 식 19종, 표기 형태, 돌연변이 M-02, 부분 검증 표시)
+        run: |
+          docker run --rm ai-model-ir-pipeline:ci python tests/regression.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: 사용자 모델 부분 검증은 --require-pass에서 실패해야 함
+        run: |
+          cat > out/partial.py <<'PY'
+          import torch
+          import torch.nn as nn
+          torch.manual_seed(0)
+
+          class Partial(nn.Module):        # Linear(100, 700)은 커널이 지원하지 않는 크기 → 시험하지 못함
+              def __init__(self):
+                  super().__init__()
+                  self.a = nn.Linear(64, 100, bias=False)
+                  self.b = nn.Linear(100, 700, bias=False)
+
+              def forward(self, x):
+                  return self.b(self.a(x))
+
+          model = Partial()
+          x = torch.randn(1, 8, 64)
+          PY
+          set +e
+          docker run --rm -v "$PWD/out:/out" ai-model-ir-pipeline:ci \
+            python -m server.cli convert /out/partial.py --require-pass | tee out/partial.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          grep -q "부분 검증" out/partial.log || { echo "「부분 검증」 표시가 없음"; exit 1; }
+          [ "$rc" -eq 1 ] || { echo "부분 검증인데 --require-pass 종료 코드가 $rc"; exit 1; }
       - name: 예시 기반 패턴 식별 (규칙 기반과 일치율)
         run: |
           docker run --rm ai-model-ir-pipeline:ci python -m rngd_pipeline.pattern_templates --check
