@@ -32,12 +32,12 @@ docker --version
 아래 한 줄로 이미지를 받고 체험 서버를 실행합니다. 처음에는 이미지(약 380MB)를 내려받느라 1~3분 정도 걸립니다.
 
 ```bash
-docker run --rm -p 127.0.0.1:8100:8100 ghcr.io/soadri/ai-model-ir-pipeline:0.7
+docker run --rm -p 127.0.0.1:8100:8100 ghcr.io/soadri/ai-model-ir-pipeline:0.8
 ```
 
-전에 같은 태그의 이미지를 받은 적이 있으면, 먼저 `docker pull ghcr.io/soadri/ai-model-ir-pipeline:0.7`로 새로 받으세요.
+전에 같은 태그의 이미지를 받은 적이 있으면, 먼저 `docker pull ghcr.io/soadri/ai-model-ir-pipeline:0.8`로 새로 받으세요.
 
-> MINOR까지 적은 태그(예: `0.7`)는 같은 계열의 **최신 오류 수정 버전**을 가리킵니다. 지금 어떤 버전인지는 [소개 페이지](https://soadri.github.io/ai-model-ir-pipeline/)나 [Release](https://github.com/soadri/ai-model-ir-pipeline/releases)에서, 실행 중인 버전은 대시보드 오른쪽 위에서 확인할 수 있습니다.
+> MINOR까지 적은 태그(예: `0.8`)는 같은 계열의 **최신 오류 수정 버전**을 가리킵니다. 지금 어떤 버전인지는 [소개 페이지](https://soadri.github.io/ai-model-ir-pipeline/)나 [Release](https://github.com/soadri/ai-model-ir-pipeline/releases)에서, 실행 중인 버전은 대시보드 오른쪽 위에서 확인할 수 있습니다.
 
 `Uvicorn running on http://0.0.0.0:8100` 메시지가 나오면 브라우저에서 **http://localhost:8100** 에 접속합니다. 종료하려면 터미널에서 `Ctrl+C`를 누르세요.
 
@@ -54,8 +54,8 @@ docker run --rm -p 127.0.0.1:8100:8100 ghcr.io/soadri/ai-model-ir-pipeline:0.7
 
 | 검증 규모 | 정상 결과 | 소요 시간 |
 |:--|:--|:--|
-| 기본 규모 (dim 16) | 커버리지 100%, NPU dialect 연산 49개, Level 1-2 12/12, Level 3 5/5 | 약 15초 |
-| 중간 규모 GQA (dim 64) | 커버리지 100%, NPU dialect 연산 52개, Level 1-2 12/12, Level 3 5/5 | 약 30초 |
+| 기본 규모 (dim 16) | 커버리지 100%, NPU dialect 연산 49개, Level 1-2 12/12, Level 3 4/4 | 약 15초 |
+| 중간 규모 GQA (dim 64) | 커버리지 100%, NPU dialect 연산 52개, Level 1-2 12/12, Level 3 4/4 | 약 30초 |
 
 결과 화면의 **변환 단계**에서 PyTorch 모델이 표준 MLIR(linalg)을 거쳐 NPU 특화 IR로 낮아지는 과정을, **IR 보기**에서 변환된 연산 목록과 IR 전체를 확인할 수 있습니다.
 
@@ -115,7 +115,7 @@ Level 3는 연산 결과의 정합성을 확인하는 단계이며, 실제 NPU�
 웹 화면 없이 바로 결과만 볼 수도 있습니다.
 
 ```bash
-docker run --rm ghcr.io/soadri/ai-model-ir-pipeline:0.7 python -m server.cli verify --scale sim_mid
+docker run --rm ghcr.io/soadri/ai-model-ir-pipeline:0.8 python -m server.cli verify --scale sim_mid
 ```
 
 직접 작성한 모델 파일을 분석하려면 파일을 컨테이너에 연결합니다.
@@ -123,13 +123,13 @@ docker run --rm ghcr.io/soadri/ai-model-ir-pipeline:0.7 python -m server.cli ver
 ```bash
 # macOS, Linux
 docker run --rm -v "$PWD/my_model.py:/tmp/model.py:ro" \
-  ghcr.io/soadri/ai-model-ir-pipeline:0.7 python -m server.cli convert /tmp/model.py
+  ghcr.io/soadri/ai-model-ir-pipeline:0.8 python -m server.cli convert /tmp/model.py
 ```
 
 ```powershell
 # Windows PowerShell (줄바꿈 기호가 백틱 `)
 docker run --rm -v "${PWD}\my_model.py:/tmp/model.py:ro" `
-  ghcr.io/soadri/ai-model-ir-pipeline:0.7 python -m server.cli convert /tmp/model.py
+  ghcr.io/soadri/ai-model-ir-pipeline:0.8 python -m server.cli convert /tmp/model.py
 ```
 
 <br>
