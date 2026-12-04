@@ -18,7 +18,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-os.environ.setdefault("RNGD_VAR_DIR", tempfile.mkdtemp(prefix="rngd-inv-"))
+# 이 시험은 저장소 자체(공개판 기준 데이터, local 실행)를 대상으로 한다. 운영판처럼 RNGD_* 환경 변수가
+# 설정된 셸에서 실행해도 결과가 같도록 저장소 기준으로 고정한다.
+for _k in ("RNGD_KERNEL_BACKEND", "RNGD_DOCKER_CONTAINER"):
+    os.environ.pop(_k, None)
+os.environ["RNGD_KERNEL_DIR"] = str(ROOT / "kernels")
+os.environ["RNGD_VAR_DIR"] = tempfile.mkdtemp(prefix="rngd-inv-")
 
 from rngd_pipeline import config, data_integrity, registry  # noqa: E402
 from rngd_pipeline.tolerance_policy import judge, judge_kernel_output, parse_measures  # noqa: E402
@@ -141,6 +146,13 @@ def main() -> int:
         config.KERNEL_DATA_DIR = orig
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+    print("6. 안내 이미지 태그 = 현재 MINOR 버전 (VERSIONING: MINOR가 바뀌면 안내 태그도 바꿈)")
+    from rngd_pipeline import __version__
+    minor = ".".join(__version__.split(".")[:2])
+    for rel in ("README.md", "docs/GUIDE.md", "docs/BUILD.md", "examples/README.md", "docker-compose.yml", "site/index.html"):
+        tags = set(re.findall(r"ai-model-ir-pipeline:(\d+\.\d+)\b", (ROOT / rel).read_text(encoding="utf-8")))
+        check(tags == {minor}, f"{rel}: 이미지 태그 {sorted(tags) or '없음'} = {minor}")
 
     print(f"\n{'불변식 모두 만족' if not FAILS else f'위반 {len(FAILS)}건: {FAILS}'}")
     return 1 if FAILS else 0

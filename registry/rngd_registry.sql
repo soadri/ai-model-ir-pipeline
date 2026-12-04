@@ -65,17 +65,17 @@ CREATE TABLE judgment_targets (
                                             family          TEXT NOT NULL REFERENCES tolerance_families(family),
                                             kernel_bin      TEXT NOT NULL,      -- 실행하는 커널
                                             data_globs      TEXT,               -- 기준 데이터 체크섬 대상 (data/ 기준 경로 패턴, 쉼표 구분). NULL = 실행 시 주입 데이터
-                                            note            TEXT
+                                            note            TEXT                -- 시험 데이터 형태 (결과에 함께 표시)
          );
-INSERT INTO "judgment_targets" VALUES('rmsnorm_e2e','RMSNorm','elementwise','pilot_golden_rmsnorm_e2e','../src/reference_data_golden_rmsnorm_e2e.rs','기본 규모');
-INSERT INTO "judgment_targets" VALUES('ffn_e2e','FFN','contraction','pilot_golden_ffn_e2e','ffn_e2e_*.bin','기본 규모');
-INSERT INTO "judgment_targets" VALUES('attn_e2e','Attention','contraction','pilot_golden_attn_e2e','attn_e2e_*.bin','기본 규모');
-INSERT INTO "judgment_targets" VALUES('block_e2e','Full Block','contraction','pilot_golden_block_e2e','block_e2e_*.bin','기본 규모');
-INSERT INTO "judgment_targets" VALUES('rmsnorm_dim64','RMSNorm','elementwise','pilot_golden_rmsnorm_dim64','../src/reference_data_rmsnorm_dim64.rs','중간 규모');
-INSERT INTO "judgment_targets" VALUES('ffn_dim64','FFN','contraction','pilot_golden_ffn_dim64','ffn_dim64_*.bin','중간 규모');
-INSERT INTO "judgment_targets" VALUES('attn_dim64','Attention','contraction','pilot_golden_attn_dim64','attn_dim64_*.bin','중간 규모');
-INSERT INTO "judgment_targets" VALUES('block_dim64','Full Block','contraction','pilot_golden_block_dim64','block_dim64_*.bin','중간 규모');
-INSERT INTO "judgment_targets" VALUES('block_dim4096f','Full Decoder Layer','contraction','pilot_golden_block_dim4096f','block_dim4096f_*.bin','실규모 (운영판 데이터)');
+INSERT INTO "judgment_targets" VALUES('rmsnorm_e2e','RMSNorm','elementwise','pilot_golden_rmsnorm_e2e','../src/reference_data_golden_rmsnorm_e2e.rs','기본 규모 — 커널 기준 데이터: 벡터 16개');
+INSERT INTO "judgment_targets" VALUES('ffn_e2e','FFN','contraction','pilot_golden_ffn_e2e','ffn_e2e_*.bin','기본 규모 — 커널 규모의 합성 데이터: 512토큰 × 64 (gemm M=512·K=64·N=512), dim 16 모델 텐서 아님');
+INSERT INTO "judgment_targets" VALUES('attn_e2e','Attention','contraction','pilot_golden_attn_e2e','attn_e2e_*.bin','기본 규모 — 커널 규모의 합성 데이터: 512토큰 × 64, 단일 헤드 d=512, dim 16 모델 텐서 아님');
+INSERT INTO "judgment_targets" VALUES('block_e2e','Full Block','contraction','pilot_golden_block_e2e','block_e2e_*.bin','기본 규모 — 커널 규모의 합성 데이터: 512토큰 × 64, dim 16 모델 텐서 아님');
+INSERT INTO "judgment_targets" VALUES('rmsnorm_dim64','RMSNorm','elementwise','pilot_golden_rmsnorm_dim64','../src/reference_data_rmsnorm_dim64.rs','중간 규모 — 커널 기준 데이터: 벡터 64개');
+INSERT INTO "judgment_targets" VALUES('ffn_dim64','FFN','contraction','pilot_golden_ffn_dim64','ffn_dim64_*.bin','중간 규모 — 커널 규모의 합성 데이터: 512 × 512 (K 분할 gemm), dim 64 모델 텐서 아님');
+INSERT INTO "judgment_targets" VALUES('attn_dim64','Attention','contraction','pilot_golden_attn_dim64','attn_dim64_*.bin','중간 규모 — dim 64 GQA 모델 구성 (seq 8 × dim 64, 헤드 8, KV 헤드 2)');
+INSERT INTO "judgment_targets" VALUES('block_dim64','Full Block','contraction','pilot_golden_block_dim64','block_dim64_*.bin','중간 규모 — dim 64 GQA Decoder Layer 구성 (seq 8 × dim 64)');
+INSERT INTO "judgment_targets" VALUES('block_dim4096f','Full Decoder Layer','contraction','pilot_golden_block_dim4096f','block_dim4096f_*.bin','실규모 — Llama-3.1 8B Decoder Layer 구성 (seq 8 × dim 4096, RoPE·인과 마스크), 운영판 데이터');
 INSERT INTO "judgment_targets" VALUES('gemm','Linear','contraction','pilot_golden_ffn_gate',NULL,'사용자 모델 (입력 주입)');
 INSERT INTO "judgment_targets" VALUES('gelu','GELU','elementwise','custom_verify_gelu',NULL,'사용자 모델 (입력 주입)');
 INSERT INTO "judgment_targets" VALUES('relu','ReLU','elementwise','custom_verify_relu',NULL,'사용자 모델 (입력 주입)');

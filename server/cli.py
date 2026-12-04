@@ -76,6 +76,8 @@ def cmd_verify(args) -> int:
         status = c.get("status") or ("PASS" if c.get("passed") else "FAIL")
         mark = {"PASS": "✓", "SKIP": "–"}.get(status, "✗")
         print(f"   {mark} {c['module']:<34} {status:4s} {c.get('judgment') or ''}")
+        if c.get("test_data"):
+            print(f"     {'':<34} 시험 데이터: {c['test_data']}")
     print("=" * 60 + f"\n소요 시간 {time.time() - started:.1f}초")
     _save(result, args.json)
     return 0 if l12.get("all_passed") and l3.get("all_passed") else 1
