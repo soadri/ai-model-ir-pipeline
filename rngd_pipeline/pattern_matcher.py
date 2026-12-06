@@ -314,7 +314,7 @@ def _find_entry_anchors(pattern, nodes, idx_to_node, succ_map, pred_map, thresho
                 if not dn: continue
                 s = _node_match_score(en, dn, strict)
                 if s > bs: bs=s; bi=di
-            if bi and bs >= threshold: a[en.id]=bi
+            if bi is not None and bs >= threshold: a[en.id]=bi   # 노드 번호 0도 유효 (v0.9.0)
             else: ok=False; break
         if ok and len(a)==len(entries): anchors.append(a)
     return anchors

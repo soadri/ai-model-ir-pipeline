@@ -2,8 +2,9 @@
 
 | 항목 | 내용 |
 |:--|:--|
-| 명세 버전 | 0.4 |
-| 기준 구현 | 파이프라인 v0.6.0 (`rngd_pipeline/e2e_pipeline.py`의 `rewrite_to_rngd`, `insert_optimization_markers`) |
+| 명세 버전 | 0.5 |
+| 기준 구현 | 파이프라인 v0.9.0 (`rngd_pipeline/e2e_pipeline.py`의 `rewrite_to_rngd`, `insert_optimization_markers`) |
+| 참조 해석기 | `rngd_pipeline/rngd_interp.py` — 이 명세대로 NPU 특화 IR을 실행 (Level 2.5) |
 | 변환 규칙 | `registry/rngd_registry.sql` (26개 항목) |
 | 작성 | 한국전자기술연구원(KETI) |
 
@@ -18,6 +19,8 @@ NPU 특화 IR은 표준 IR과 NPU 커널 사이에 두는 중간 표현입니다
 ```
 PyTorch 모델 ──torch-mlir──▶ 표준 IR (linalg, arith, math, tensor) ──NPU 특화 IR 변환──▶ NPU 특화 IR (rngd.* + 남은 표준 연산) ──▶ vISA 커널
 ```
+
+**참조 해석기(v0.9.0).** `rngd_pipeline/rngd_interp.py`는 이 문서 4절의 정의대로 `rngd.*` 연산과 남은 표준 연산을 numpy(f64)로 실행합니다. 검증의 Level 2.5는 이 실행 결과를 표준 IR(linalg) 실행 결과와 비교해, 변환이 계산의 의미를 바꾸지 않았는지 숫자로 확인합니다. 명세에 없는 연산·속성, shape이 맞지 않는 연산, 값이 채워지지 않은 텐서(`tensor.empty`)를 값으로 읽는 연산은 해석 오류(검증 실패)입니다. 이 문서와 해석기가 다르면 해석기를 문서에 맞춰 고칩니다.
 
 명세를 공개하는 목적은 두 가지입니다. 파이프라인 사용자가 변환 결과를 정확히 해석할 수 있게 하고, 다른 NPU를 대상으로 같은 구조의 Dialect와 백엔드를 만들려는 개발자에게 참조가 되게 하는 것입니다(7절).
 
@@ -98,7 +101,8 @@ PyTorch 모델 ──torch-mlir──▶ 표준 IR (linalg, arith, math, tensor)
 
 - **본문 판별**: `linalg.generic`의 본문(body)에 위 계산 중 하나만 있으면 해당 `op`로 바꿉니다. 본문이 여러 계산으로 이루어진 경우는 `sigmoid`, `gelu`, `relu`만 인식하며, 그 밖의 조합은 변환하지 않고 미분류로 남깁니다. `gelu`는 연산 순서, 상수 값(√2, 1, 0.5), 데이터 흐름(같은 x를 나누고 다시 곱함)을 모두 확인해 비슷한 다른 식을 GELU로 판별하지 않습니다. tanh 근사 GELU(`approximate="tanh"`)는 고정한 torch-mlir 버전에서 `linalg`로 내려가지 않아 대상이 아닙니다. `relu`는 비교 상수가 0이고 고르는 값이 같은 x와 0일 때만 인식하며(`max(x, 1)`, Leaky ReLU 등은 제외), 비교 방향은 `arith.cmpf`의 `predicate` 속성으로 읽습니다.
 - **크기가 다른 피연산자**: 두 피연산자의 shape이 다르면 크기 1인 축을 상대 쪽 크기로 늘려 계산합니다. 예를 들어 RMSNorm의 정규화는 `[1, 8, 64]`와 `[1, 8, 1]`을 곱합니다.
-- **상수와의 연산**: torch-mlir가 상수와의 연산을 "상수로 채운 출력 텐서 + 입력 하나"로 표현하는 경우, 그 출력 텐서를 두 번째 피연산자로 바꿔 이항 연산으로 만듭니다.
+- **상수와의 연산**: torch-mlir는 스칼라 상수와의 연산(RMSNorm의 `/dim`, `+eps`, Attention의 `×scale` 등)을 "입력 하나 + 빈 출력 텐서" generic의 본문에서 상수를 직접 읽는 식(`divf %in, %cst`)으로 표현합니다. 변환은 본문 연산의 실제 피연산자를 확인해, 상수면 **그 값으로 채운 상수 텐서**(`arith.constant dense<값>`)를, 출력 누적값이면 출력 텐서를 피연산자로 씁니다. 피연산자 순서(예: `c / x`)도 본문 그대로 지킵니다. 어느 쪽도 아니거나 출력 텐서가 빈 텐서면 변환하지 않습니다. (v0.8.x까지는 빈 출력 텐서를 그대로 두 번째 피연산자로 써서 상수 값이 NPU 특화 IR에서 사라졌습니다. v0.9.0에서 고쳤습니다.)
+- **방송 규칙 확인**: 입력의 indexing map이 위 규칙(뒤쪽 축 정렬, 크기 1 축 늘리기)과 다르면 변환하지 않습니다.
 
 ```mlir
 %19 = "rngd.elementwise"(%arg0) {op = "pow2"} : (tensor<1x8x64xf32>) -> tensor<1x8x64xf32>
@@ -212,7 +216,7 @@ NPU 특화 IR 변환과 복합 패턴 식별이 끝난 뒤, 식별 결과와 실
 | 구분 | 연산 | 개수 | 의미 |
 |:--|:--|:--:|:--|
 | 데이터 배치 | `tensor.expand_shape`, `tensor.collapse_shape`, `tensor.extract_slice`, `tensor.concat`, `tensor.empty` | 38 | 텐서 모양만 바꾸거나 메모리를 준비하며, 계산은 없음 |
-| 흡수 대상 | `arith.constant`, `linalg.fill` | 22 | 상수와 초기화. 인접 NPU 연산에 통합될 수 있음 |
+| 흡수 대상 | `arith.constant`, `linalg.fill` | 27 | 상수와 초기화. 인접 NPU 연산에 통합될 수 있음. 스칼라 상수와의 원소 연산이 쓰는 상수 텐서 5개 포함(4.5절, v0.9.0) |
 | IR 구조 | `builtin.module`, `func.func`, `func.return`, `ml_program.global` | 4 | 모듈·함수 정의 |
 
 <br>
@@ -244,7 +248,7 @@ NPU 특화 IR 변환과 복합 패턴 식별이 끝난 뒤, 식별 결과와 실
 | 연산 계열 | 항목 | 실행 데이터 타입 | 허용 오차 |
 |:--|:--|:--|:--|
 | contraction | gemm, batch_gemm, gemv, dot_product | bf16 | 상대 오차 5% 이하 (분모 하한 0.01) |
-| elementwise | add, sub, mul, div, exp, log, sqrt, rsqrt, tanh, sin, cos, erf, pow2, sigmoid, silu, negf, gelu, relu | f32 | 상대 오차 1% 이하 (분모 하한 0.001) |
+| elementwise | add, sub, mul, div, exp, log, sqrt, rsqrt, tanh, sin, cos, erf, pow2, sigmoid, silu, negf, gelu, relu | f32 | 상대 오차 0.1% 이하 (분모 하한 0.001) |
 | reduce | reduce_sum, reduce_max | f32 | 상대 오차 1% 이하 (분모 하한 0.001) |
 | layout | transpose, broadcast | f32 | 값이 정확히 같아야 함 |
 
@@ -273,3 +277,4 @@ NPU 특화 IR 변환과 복합 패턴 식별이 끝난 뒤, 식별 결과와 실
 | 0.2 | v0.2.0 | 최적화 마커 추가 (`rngd.fusion`, `rngd.kernel_hint`, `rngd.exec`), `rngd.elementwise`에 `negf`(부호 반전) 추가 |
 | 0.3 | v0.5.0 | `rngd.elementwise`에 `gelu`(erf 방식) 추가, 복합 패턴에 GELU와 GELU 계열 FFN(GELU, GeGLU) 및 커널 후보(`fused_gelu`, `fused_gelu_ffn`, `fused_geglu_ffn`) 추가 |
 | 0.4 | v0.6.0 | 문서의 「재작성」을 「변환」으로 표현 정리, `rngd.elementwise`에 `relu` 추가, 복합 패턴에 ReLU와 FFN(ReGLU, ReLU) 및 커널 후보(`fused_relu`, `fused_reglu_ffn`, `fused_relu_ffn`) 추가 |
+| 0.5 | v0.9.0 | **스칼라 상수와의 원소 연산이 상수 값을 잃던 오류 수정**: 상수를 같은 값으로 채운 상수 텐서로 전달(4.5절). 이항 원소 연산의 피연산자 순서·방송 규칙 확인 추가. 참조 해석기(`rngd_interp.py`)와 Level 2.5 검증 추가. elementwise 허용 오차 1% → 0.1%(8절) |

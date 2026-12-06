@@ -15,6 +15,7 @@ import torch
 import torch_mlir
 from torch_mlir.ir import (
     Context, Module, Operation, InsertionPoint, StringAttr, RankedTensorType, FloatAttr, IntegerAttr,
+    DenseElementsAttr,
 )
 
 
@@ -225,6 +226,95 @@ def _match_relu(body_block) -> bool:
         return False
 
 
+
+# ── 이항 원소 연산의 피연산자 확인 (v0.9.0, 2차 자체 점검 F-32) ───────────────────
+# torch-mlir는 스칼라 상수와의 연산(예: RMSNorm의 /dim, +eps, Attention의 ×scale)을 「입력 1개 + 빈 출력
+# 텐서(tensor.empty)」 generic의 본문에서 상수를 직접 읽는 식(divf %in, %cst)으로 표현한다. v0.8.x까지는
+# 이 출력 텐서를 두 번째 피연산자로 써서 상수 값이 NPU 특화 IR에서 사라졌다. 이제 본문의 실제 피연산자를
+# 확인해, 상수면 그 값으로 채운 상수 텐서를, 출력 누적값이면 출력 텐서를 피연산자로 쓰고, 어느 쪽도 아니면
+# 변환하지 않는다.
+
+def _scalar_const(v):
+    """스칼라 상수 Value의 값 (arith.constant, 형 변환 truncf·extf 통과). 상수가 아니면 None."""
+    owner = v.owner
+    if not hasattr(owner, "operation"):
+        return None
+    name = owner.operation.name
+    if name in ("arith.truncf", "arith.extf"):
+        inner = _scalar_const(owner.operands[0])
+        if inner is None:
+            return None
+        import numpy as _np
+        return float(_np.float32(inner)) if name == "arith.truncf" else inner
+    if name == "arith.constant":
+        try:
+            return FloatAttr(owner.attributes["value"]).value
+        except (KeyError, ValueError, TypeError):
+            return None
+    return None
+
+
+def _binary_operand_roles(body_block, arith_op_name):
+    """본문의 이항 연산 피연산자 역할: ("in0"|"in1"|"out"|("const", 값), ...) 두 개. 해석 불가면 None.
+    본문은 「상수·형 변환 → 이항 연산 하나 → yield(그 결과)」여야 한다."""
+    ops = list(body_block.operations)
+    bins = [o for o in ops if o.operation.name == arith_op_name]
+    if len(bins) != 1 or ops[-1].operation.name != "linalg.yield" or len(ops[-1].operands) != 1:
+        return None
+    b = bins[0]
+    if ops[-1].operands[0] != b.results[0]:
+        return None
+    args = list(body_block.arguments)
+    roles = []
+    for v in b.operands:
+        if v in args:
+            roles.append(("in%d" % args.index(v)) if args.index(v) < len(args) - 1 else "out")
+        else:
+            c = _scalar_const(v)
+            if c is None:
+                return None
+            roles.append(("const", c))
+    return roles
+
+
+def _maps_numpy_broadcastable(op) -> bool:
+    """입력 indexing map이 IR_SPEC 4.5절의 방송 규칙(뒤쪽 축 정렬, 크기 1 축 늘리기)과 같은지 확인.
+    출력 map은 항등이어야 하고, 입력은 출력의 뒤쪽 축에 순서대로 대응하거나 상수 0(크기 1)이어야 한다."""
+    try:
+        maps = [str(m) for m in op.attributes["indexing_maps"]]
+        n_out = len(op.results)
+        parsed = []
+        for m in maps:
+            mm = re.search(r"\(([^)]*)\)\s*->\s*\(([^)]*)\)", m)
+            parsed.append(([d.strip() for d in mm.group(1).split(",") if d.strip()],
+                           [r.strip() for r in mm.group(2).split(",") if r.strip()]))
+        dims = parsed[0][0]
+        for _, res in parsed[-n_out:]:
+            if res != dims:
+                return False
+        for k, (_, res) in enumerate(parsed[:-n_out]):
+            shape = list(RankedTensorType(op.operands[k].type).shape)
+            tail = dims[len(dims) - len(res):]
+            for j, (r, d) in enumerate(zip(res, tail)):
+                if r == d:
+                    continue
+                if r == "0" and shape[j] == 1:
+                    continue
+                return False
+        return True
+    except (KeyError, AttributeError, ValueError, TypeError):
+        return False
+
+
+def _splat_const(result_type, value, loc):
+    """result_type 모양을 value로 채운 arith.constant (현재 삽입 위치에 생성)."""
+    elem = RankedTensorType(result_type).element_type
+    with loc:
+        attr = DenseElementsAttr.get_splat(result_type, FloatAttr.get(elem, value))
+        return Operation.create("arith.constant", results=[result_type], attributes={"value": attr},
+                                loc=loc).results[0]
+
+
 @dataclass
 class RngdSpec:
     family: Literal["elementwise", "contraction", "reduce", "layout"]
@@ -369,7 +459,11 @@ def rewrite_to_rngd(module: Module):
         if num_ins == 2 and len(binary_ops_present) == 1 and not unary_ops_present:
             arith_op_name = binary_ops_present[0]
             rngd_op_name = ARITH_BINARY_OPS[arith_op_name]
-            lhs, rhs = op.operands[0], op.operands[1]
+            roles = _binary_operand_roles(body_block, arith_op_name)
+            # 본문이 두 입력을 그대로 계산해야 함 (순서가 바뀐 경우도 반영). 방송은 명세 규칙과 같아야 함
+            if roles not in (["in0", "in1"], ["in1", "in0"]) or not _maps_numpy_broadcastable(op):
+                return False
+            lhs, rhs = (op.operands[0], op.operands[1]) if roles == ["in0", "in1"] else (op.operands[1], op.operands[0])
             result_type = op.results[0].type
             shape = list(RankedTensorType(result_type).shape)
 
@@ -403,17 +497,29 @@ def rewrite_to_rngd(module: Module):
         if num_ins == 1 and len(binary_ops_present) == 1 and not unary_ops_present:
             arith_op_name = binary_ops_present[0]
             rngd_op_name = ARITH_BINARY_OPS[arith_op_name]
-            lhs = op.operands[0]            # ins[0] — 실제 입력
-            rhs = op.operands[1]            # outs[0] init — pre-filled 상수/텐서
             result_type = op.results[0].type
             shape = list(RankedTensorType(result_type).shape)
+            roles = _binary_operand_roles(body_block, arith_op_name)
+            if roles is None or "in0" not in roles or not _maps_numpy_broadcastable(op):
+                return False
+            other = roles[1] if roles[0] == "in0" else roles[0]
+            if other == "out":
+                # 출력 누적값을 실제로 읽는 경우: 출력 텐서가 값으로 채워져 있어야 함 (빈 텐서면 변환하지 않음)
+                init_owner = op.operands[1].owner
+                if hasattr(init_owner, "operation") and init_owner.operation.name == "tensor.empty":
+                    return False
+            elif not (isinstance(other, tuple) and other[0] == "const"):
+                return False
 
             _cur["ann_before"] = [
-                (arith_op_name, f'broadcast 연산 감지 → rngd.elementwise op="{rngd_op_name}" (outs init가 두 번째 피연산자)'),
-                ("linalg.generic", "broadcast binary — ins(1) + outs(1) 구조가 rngd.elementwise로 대체됨"),
+                (arith_op_name, f'상수·출력값과의 연산 감지 → rngd.elementwise op="{rngd_op_name}"'
+                                + (f" (상수 {other[1]:g})" if isinstance(other, tuple) else " (outs 값이 피연산자)")),
+                ("linalg.generic", "입력 1개 + 상수(또는 출력값) 구조가 rngd.elementwise로 대체됨"),
             ]
 
             with InsertionPoint(op):
+                second = _splat_const(result_type, other[1], op.location) if isinstance(other, tuple) else op.operands[1]
+                lhs, rhs = (op.operands[0], second) if roles[0] == "in0" else (second, op.operands[0])
                 new_op = Operation.create(
                     "rngd.elementwise",
                     results=[result_type],
@@ -425,7 +531,7 @@ def rewrite_to_rngd(module: Module):
             op.erase()
 
             _cur["ann_after"] = [
-                ("rngd.elementwise", f'broadcast binary — op="{rngd_op_name}" (outs init 흡수)'),
+                ("rngd.elementwise", f'op="{rngd_op_name}" — 상수는 같은 값으로 채운 상수 텐서(arith.constant)로 전달'),
             ]
             _cur["spec"] = RngdSpec(family="elementwise", rngd_op=rngd_op_name, shape=shape)
             return True
@@ -1897,6 +2003,15 @@ class DfNode:
     inputs: list                # 입력 SSA 이름 리스트
     input_sources: list         # 각 입력의 출처: "rngd" | "arg" | "const" | "other"
     dtype: str                  # 출력 dtype (f32, bf16 등)
+    producers: list = field(default_factory=list)   # 입력마다 데이터 이동 연산을 지나 닿는 rngd 연산 SSA 목록
+
+
+# 값을 바꾸지 않고 옮기기만 하는 표준 연산 (v0.9.0, 2차 자체 점검 F-04)
+# rngd 연산의 결과가 이 연산들을 지나 다음 rngd 연산에 들어가도 데이터 흐름 간선으로 본다.
+LAYOUT_PASSTHROUGH_OPS = {
+    "tensor.expand_shape", "tensor.collapse_shape", "tensor.cast", "tensor.reshape",
+    "tensor.extract_slice", "tensor.concat", "tensor.insert_slice",
+}
 
 
 def extract_dataflow(module: Module) -> list:
@@ -1921,10 +2036,27 @@ def extract_dataflow(module: Module) -> list:
             return _ssa_name(op.results[0])
         return "??"
 
-    def _input_source(value, rngd_set) -> str:
-        """입력 값의 출처 분류"""
+    def _trace_producers(value, depth=0) -> list:
+        """데이터 이동 연산(LAYOUT_PASSTHROUGH_OPS)을 거슬러 올라가 닿는 rngd 연산의 SSA 이름 목록"""
         name = _ssa_name(value)
-        if name in rngd_set:
+        if name in rngd_results:
+            return [name]
+        owner = value.owner
+        if depth > 64 or owner is None or not hasattr(owner, "operation"):
+            return []
+        if owner.operation.name not in LAYOUT_PASSTHROUGH_OPS:
+            return []
+        found = []
+        for v in owner.operands:
+            for p in _trace_producers(v, depth + 1):
+                if p not in found:
+                    found.append(p)
+        return found
+
+    def _input_source(value, rngd_set) -> str:
+        """입력 값의 출처 분류 (데이터 이동 연산을 지나 rngd 연산에 닿으면 rngd)"""
+        name = _ssa_name(value)
+        if name in rngd_set or _trace_producers(value):
             return "rngd"
         owner = value.owner
         if owner is None or not hasattr(owner, "name"):
@@ -1977,8 +2109,12 @@ def extract_dataflow(module: Module) -> list:
                         input_names = []
                         input_sources = []
                         in_shapes = []
+                        producers = []
                         for operand in inner.operands:
-                            input_names.append(_ssa_name(operand))
+                            prods = _trace_producers(operand)
+                            producers.append(prods)
+                            # 생산자가 하나면 그 이름을 입력으로 기록 (형태 변환을 지나도 패턴 식별이 이어짐)
+                            input_names.append(prods[0] if len(prods) == 1 else _ssa_name(operand))
                             input_sources.append(_input_source(operand, rngd_results))
                             in_shapes.append(_shape_list(operand))
 
@@ -1993,6 +2129,7 @@ def extract_dataflow(module: Module) -> list:
                             inputs=input_names,
                             input_sources=input_sources,
                             dtype=_dtype_str(inner.results[0]) if inner.results else "??",
+                            producers=producers,
                         )
                         nodes.append(node)
                     else:
@@ -2033,6 +2170,23 @@ class FusionGroup:
     node_indices: list   # DfNode.idx 리스트
     description: str     # 사람이 읽을 수 있는 설명
     kernel_hint: Optional[str] = None  # 그룹별 특화 커널 후보. 없으면 FUSION_KERNEL_HINTS[name]
+
+
+
+def _ancestors_upto(start, preds, target, limit=10000):
+    """start와 그 조상 노드 중 target까지의 집합 (target이 조상이면 포함). start가 None이면 빈 집합."""
+    if start is None:
+        return set()
+    seen, stack = {start}, [start]
+    while stack and len(seen) < limit:
+        i = stack.pop()
+        if i == target:
+            continue
+        for j in preds.get(i, ()):
+            if j not in seen:
+                seen.add(j)
+                stack.append(j)
+    return seen
 
 
 def detect_fusion_patterns(nodes: list) -> list:
@@ -2196,63 +2350,88 @@ def detect_fusion_patterns(nodes: list) -> list:
                         description=f"Residual connection: rngd+other skip",
                     ))
 
-    # ── Attention 전체 감지 ──
-    # 패턴: 연속된 batch_gemm 3개(QKV) + score 연산 + Softmax + batch_gemm(AV) + batch_gemm(O_proj)
-    # QKV는 같은 외부 입력을 공유하는 batch_gemm 3개로 식별
-    gemm_nodes = [n for n in nodes if n.op_type in ("rngd.batch_gemm", "rngd.gemm")]
-    for i, gn in enumerate(gemm_nodes):
-        # 같은 입력(other/arg)을 공유하는 연속 gemm 3개 찾기
-        if i + 2 >= len(gemm_nodes):
-            continue
-        g1, g2, g3 = gemm_nodes[i], gemm_nodes[i+1], gemm_nodes[i+2]
-        # 3개가 연속 인덱스이고 같은 입력을 하나 이상 공유
-        shared_inputs = set()
-        g1_inputs = set(inp for inp, src in zip(g1.inputs, g1.input_sources))
-        g2_inputs = set(inp for inp, src in zip(g2.inputs, g2.input_sources))
-        shared_inputs = g1_inputs & g2_inputs
-        if not shared_inputs:
-            continue
-        # g3도 같은 입력 공유 확인
-        g3_inputs = set(inp for inp, src in zip(g3.inputs, g3.input_sources))
-        g3_shares = bool(shared_inputs & g3_inputs)
-        if not g3_shares:
-            continue
+    # ── Attention 전체 감지 (v0.9.0, 2차 자체 점검 F-21: 의존 관계 확인) ──
+    # 연산 순서·입력 공유만 보면 MoE의 라우터(gemm 3개 + Softmax)를 Attention으로 잘못 본다.
+    # 이제 데이터 흐름 간선(F-04 조치로 형태 변환을 지나는 간선 포함)으로 다음 의존 관계를 모두 확인한다.
+    #   점수 계산:  Softmax의 max 입력을 거슬러 가장 가까운 행렬 곱(S). S의 두 입력이 각각 행렬 곱(Q·K 프로젝션)에서 옴
+    #   가중합:     Softmax 출력(div)에서 이어지는 가장 가까운 행렬 곱(AV). AV의 다른 입력이 행렬 곱(V 프로젝션)에서 옴
+    #   범위:       가장 앞의 Q·K·V 프로젝션 ~ AV 뒤에 이어지는 출력 프로젝션(없으면 AV)
+    gemm_types_att = ("rngd.batch_gemm", "rngd.gemm")
+    preds = {n.idx: set() for n in nodes}
+    for n in nodes:
+        for prods, inp in zip(n.producers or [[i] for i in n.inputs], n.inputs):
+            for s in prods:
+                if s in ssa_to_idx:
+                    preds[n.idx].add(ssa_to_idx[s])
+    succs = {n.idx: set() for n in nodes}
+    for i, ps in preds.items():
+        for q in ps:
+            succs[q].add(i)
 
-        # QKV 이후 Softmax까지의 범위 찾기
-        qkv_start = g1.idx
-        # 이미 감지된 SOFTMAX가 QKV 뒤에 있는지
-        softmax_group = None
-        for sg in groups:
-            if sg.name == "SOFTMAX" and min(sg.node_indices) > qkv_start:
-                softmax_group = sg
-                break
-        if not softmax_group:
-            continue
+    def _nearest_contraction(start, step):
+        """start에서 step(preds|succs) 방향으로 행렬 곱이 아닌 연산만 지나 처음 닿는 행렬 곱들"""
+        found, seen, frontier = set(), {start}, [start]
+        while frontier:
+            nxt = []
+            for i in frontier:
+                for j in step[i]:
+                    if j in seen:
+                        continue
+                    seen.add(j)
+                    if idx_to_node[j].op_type in gemm_types_att:
+                        found.add(j)
+                    else:
+                        nxt.append(j)
+            frontier = nxt
+        return found
 
-        # Softmax 이후 ~ 첫 번째 RESIDUAL 직전이 Attention 범위
-        softmax_end = max(softmax_group.node_indices)
-
-        # 첫 번째 RESIDUAL add를 찾아 그 직전에서 끊기
-        attn_end = None
-        for rg in groups:
-            if rg.name == "RESIDUAL" and min(rg.node_indices) > softmax_end:
-                attn_end = min(rg.node_indices) - 1
-                break
-        if attn_end is None:
-            # RESIDUAL 없으면 softmax 이후 첫 gemm(o_proj)까지
-            post_gemms = [gn for gn in gemm_nodes if gn.idx > softmax_end]
-            if not post_gemms:
+    def _operand_projections(node_idx, operand_k):
+        """행렬 곱 노드의 k번째 피연산자를 거슬러 가장 가까운 행렬 곱들"""
+        node = idx_to_node[node_idx]
+        prods = (node.producers[operand_k] if node.producers else [node.inputs[operand_k]])
+        out = set()
+        for s in prods:
+            j = ssa_to_idx.get(s)
+            if j is None:
                 continue
-            attn_end = post_gemms[0].idx
+            if idx_to_node[j].op_type in gemm_types_att:
+                out.add(j)
+            else:
+                out |= _nearest_contraction(j, preds)
+        return out
 
-        attn_indices = [n.idx for n in nodes if qkv_start <= n.idx <= attn_end]
+    for sg in [g for g in groups if g.name == "SOFTMAX"]:
+        m_idx, d_idx = sg.node_indices[0], sg.node_indices[-1]
+        scores = sorted(_nearest_contraction(m_idx, preds))
+        avs = sorted(_nearest_contraction(d_idx, succs))
+        if len(scores) != 1 or len(avs) != 1 or len(idx_to_node[scores[0]].inputs) != 2:
+            continue
+        s_idx, av_idx = scores[0], avs[0]
+        q_proj, k_proj = _operand_projections(s_idx, 0), _operand_projections(s_idx, 1)
+        av = idx_to_node[av_idx]
+        if len(av.inputs) != 2:
+            continue
+        def _operand_from(node, k, target):
+            """node의 k번째 피연산자가 target 연산의 결과에서 오는지 (중간 연산을 지나도 됨)"""
+            prods = node.producers[k] if node.producers else [node.inputs[k]]
+            return any(target in _ancestors_upto(ssa_to_idx.get(s), preds, target) for s in prods)
 
+        from_softmax = [k for k in range(2) if _operand_from(av, k, d_idx)]
+        if len(from_softmax) != 1:
+            continue
+        v_proj = _operand_projections(av_idx, 1 - from_softmax[0])
+        if not (q_proj and k_proj and v_proj):
+            continue
+        outs = sorted(_nearest_contraction(av_idx, succs))
+        attn_end = outs[0] if len(outs) == 1 else av_idx
+        attn_start = min(q_proj | k_proj | v_proj)
+        attn_indices = [n.idx for n in nodes if attn_start <= n.idx <= attn_end]
         groups.append(FusionGroup(
             name="ATTENTION",
             node_indices=attn_indices,
-            description=f"Multi-Head Attention: QKV proj → score(QK^T·scale) → Softmax → AV → O proj — {len(attn_indices)} ops",
+            description=f"Multi-Head Attention: QKV proj → score(QK^T·scale) → Softmax → AV → O proj — {len(attn_indices)} ops "
+                        f"(의존 관계 확인: Q·K→점수 {idx_to_node[s_idx].ssa_name}, Softmax→가중합 {av.ssa_name}, V→가중합)",
         ))
-        break  # Block당 1개
 
     # ── FFN 전체 감지 ──
     # 패턴: batch_gemm(gate) → sigmoid → mul(silu) → batch_gemm(up) → mul(gate*up) → batch_gemm(down)

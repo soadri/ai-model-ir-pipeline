@@ -9,6 +9,8 @@
 3. 돌연변이 M-02(rsqrt 변환 규칙 삭제): 기본 모델 Level 1-2가 실패해야 함 (F-16)
 4. 사용자 모델에 시험할 수 없는 Linear가 섞이면 「부분 검증」이고 all_passed가 아님 (F-19)
 5. torch.relu로 쓴 활성화 함수는 「검증 안 됨」으로 드러남 (F-19·F-24)
+6. 돌연변이 M-01(덧셈→뺄셈 대응)·M-03(transpose_rhs 누락)·M-13(상수 값 변경)은 Level 2.5가 실패해야 함 (F-15·F-32)
+7. 데이터 흐름 간선: 형태 변환을 지나는 간선 누락 0개 (F-04), Attention은 의존 관계로 판별해 MoE 오탐 0 (F-21)
 """
 from __future__ import annotations
 
@@ -134,6 +136,146 @@ def main(argv: list[str]) -> int:
             t["math.rsqrt"] = v
     failed = [c["name"] for c in mut["checks"] if not c["passed"]]
     check(not mut["all_passed"], f"rsqrt 규칙 삭제: Level 1-2 {mut['pass_count']}/{len(mut['checks'])}, 실패 {failed}")
+
+    print("6. NPU 특화 IR 의미 돌연변이 → Level 2.5 실패 (F-15·F-32)")
+    import rngd_pipeline.verify_transform as vt
+    L25 = "NPU 특화 IR 수치 의미 (Level 2.5)"
+
+    def level25(res):
+        return next((c for c in res["checks"] if c["name"] == L25), None)
+
+    c = level25(base)
+    check(c is not None and c["passed"], f"원래 규칙: Level 2.5 통과", c["actual"] if c else "항목 없음")
+
+    def run_with_rewrite(post):
+        orig = vt.rewrite_to_rngd
+
+        def mutated(module):
+            out = orig(module)
+            post(module)
+            return out
+        vt.rewrite_to_rngd = mutated
+        try:
+            return preset_verify.run_level12("sim_small")
+        finally:
+            vt.rewrite_to_rngd = orig
+
+    def walk(module):
+        stack = [module.operation]
+        while stack:
+            o = stack.pop()
+            yield o
+            for r in o.regions:
+                for b in r.blocks:
+                    stack.extend(x.operation for x in b.operations)
+
+    e2e.ARITH_BINARY_OPS["arith.addf"] = "sub"
+    try:
+        mut = preset_verify.run_level12("sim_small")
+    finally:
+        e2e.ARITH_BINARY_OPS["arith.addf"] = "add"
+    c = level25(mut)
+    check(c is not None and not c["passed"], "M-01 덧셈→뺄셈 대응: Level 2.5 실패" + (f" — {c['actual'][:90]}" if c else ""), c["actual"] if c else "항목 없음")
+
+    def drop_transpose(module):
+        for o in walk(module):
+            if o.name == "rngd.gemm" and "transpose_rhs" in o.attributes:
+                del o.attributes["transpose_rhs"]
+    c = level25(run_with_rewrite(drop_transpose))
+    check(c is not None and not c["passed"], "M-03 transpose_rhs 누락: Level 2.5 실패" + (f" — {c['actual'][:90]}" if c else ""), c["actual"] if c else "항목 없음")
+
+    def change_const(module):
+        from torch_mlir.ir import DenseElementsAttr, FloatAttr, RankedTensorType
+        for o in walk(module):
+            if o.name == "rngd.elementwise" and str(o.attributes["op"]) == '"div"':
+                src = o.operands[1].owner
+                if hasattr(src, "operation") and src.operation.name == "arith.constant":
+                    ty = o.operands[1].type
+                    with o.location:
+                        src.operation.attributes["value"] = DenseElementsAttr.get_splat(
+                            ty, FloatAttr.get(RankedTensorType(ty).element_type, 17.0))
+                    return
+    c = level25(run_with_rewrite(change_const))
+    check(c is not None and not c["passed"], "M-13 상수 값 변경(RMSNorm 평균 ÷16→÷17): Level 2.5 실패" + (f" — {c['actual'][:90]}" if c else ""),
+          c["actual"] if c else "항목 없음")
+
+    print("7. 데이터 흐름 간선 (F-04)과 Attention 의존 관계 (F-21)")
+    import torch_mlir
+    from torch_mlir.ir import Context, Module
+    from rngd_pipeline.e2e_pipeline import rewrite_to_rngd
+    import json as _json
+    from rngd_pipeline.e2e_pipeline import extract_dataflow, detect_fusion_patterns, LAYOUT_PASSTHROUGH_OPS
+    from rngd_pipeline.models import LlamaDecoderLayer
+
+    def graph(model, x):
+        m = Module.parse(str(torch_mlir.compile(model.eval(), (x,), output_type="linalg-on-tensors",
+                                                use_make_fx=True)), Context())
+        rewrite_to_rngd(m)
+        return m, extract_dataflow(m)
+
+    def missing_edges(m, nodes):
+        """IR을 직접 걸어 rngd 피연산자가 데이터 이동 연산만 지나 rngd 연산에 닿는데 간선이 없는 경우를 센다"""
+        def reaches_rngd(v, depth=0):
+            o = v.owner
+            if not hasattr(o, "operation") or depth > 64:
+                return False
+            name = o.operation.name
+            if name.startswith("rngd."):
+                return True
+            return name in LAYOUT_PASSTHROUGH_OPS and any(reaches_rngd(u, depth + 1) for u in o.operands)
+        ops = []
+        stack = [m.operation]
+        while stack:
+            o = stack.pop()
+            for r in o.regions:
+                for b in r.blocks:
+                    for x in b.operations:
+                        (ops.append(x.operation) if x.operation.name.startswith("rngd.") else stack.append(x.operation))
+        want = sum(1 for o in ops for v in o.operands if reaches_rngd(v))
+        have = sum(1 for n in nodes for s in n.input_sources if s == "rngd")
+        return want - have, want
+
+    torch.manual_seed(42)
+    sd = preset_verify.SCALES["sim_mid"]
+    llama = LlamaDecoderLayer(sd["dim"], sd["hidden"], sd["n_heads"], sd["n_kv_heads"], sd["head_dim"], sd["seq"],
+                              always_repeat_kv=True)
+    m, nodes = graph(llama, torch.randn(1, sd["seq"], sd["dim"]))
+    llama_nodes = nodes
+    miss, want = missing_edges(m, nodes)
+    check(miss == 0, f"중간 규모: 간선 누락 0개 (간선 {want}개, 조치 전에는 33개만 기록)", f"누락 {miss}개")
+
+    text = (ROOT / "web" / "js" / "examples.js").read_text(encoding="utf-8")
+    examples = {e["title"]: e["code"] for e in _json.loads(re.sub(r",\s*\]\s*;?\s*$", "]", text[text.index("["):].strip()))}
+
+    def example(key):
+        title = next(k for k in examples if key in k)
+        ns: dict = {}
+        exec(examples[title], ns)  # noqa: S102 — 저장소에 들어 있는 대시보드 예시 코드
+        return graph(ns["model"], ns["x"])
+
+    for key in ("GELU FFN", "GeGLU"):
+        m, nodes = example(key)
+        miss, want = missing_edges(m, nodes)
+        check(miss == 0 and want >= 2, f"{key}: gemm→활성화→gemm 간선 {want}개, 누락 0개", f"누락 {miss}개")
+
+    names = lambda nodes: [g.name for g in detect_fusion_patterns(nodes)]
+    check("ATTENTION" not in names(example("MoE")[1]), "MoE 예시: Attention 오탐 0 (라우터 gemm + Softmax)")
+    check("ATTENTION" in names(example("Multi-Head")[1]), "Multi-Head Attention 예시: Attention 식별 (QKV 한 번에 계산하는 구조)")
+    check("ATTENTION" in names(llama_nodes),
+          "Llama 중간 규모: Attention 식별")
+
+    class SoftmaxNoV(nn.Module):          # 점수만 있고 가중합이 없는 구조 → Attention 아님
+        def __init__(self):
+            super().__init__()
+            self.q = nn.Linear(64, 64, bias=False)
+            self.k = nn.Linear(64, 64, bias=False)
+            self.v = nn.Linear(64, 64, bias=False)
+
+        def forward(self, x):
+            s = torch.softmax(self.q(x) @ self.k(x).transpose(-1, -2), dim=-1)
+            return s.sum(-1, keepdim=True) * self.v(x)
+    check("ATTENTION" not in names(graph(SoftmaxNoV(), torch.randn(1, 8, 64))[1]),
+          "점수·Softmax는 있으나 가중합(행렬 곱)이 없는 구조 → Attention 아님")
 
     print("4·5. 사용자 모델 Level 3 집계 (부분 검증)")
     from rngd_pipeline.custom_npu_verify import verify_custom_model_full

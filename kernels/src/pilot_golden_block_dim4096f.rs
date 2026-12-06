@@ -10,6 +10,13 @@ fn bf16_vec_from_bin(path: &str) -> Vec<bf16> {
     load_bf16_bin(path).chunks(2).map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]]))).collect()
 }
 fn bf16_to_f32(data: &[bf16]) -> Vec<f32> { data.iter().map(|v| f32::from(*v)).collect() }
+// 중간 출력 기준 데이터 (kernels/tools/gen_dim4096f_stages.py가 만든 f32 파일, 2차 자체 점검 F-27).
+// 파일이 없으면 빈 벡터를 돌려주고, 측정값의 기대값 원소 수가 0이 되어 판정이 실패한다(실패 기본값).
+fn load_f32_raw(path: &str) -> Vec<f32> {
+    std::fs::read(path)
+        .map(|b| b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        .unwrap_or_default()
+}
 fn pack_bf16_m16(data: &[f32], rows: usize, cols: usize) -> Vec<u8> {
     let pr=16; let pc=256;
     let mut buf = vec![0u8; pr*pc*2];
@@ -191,6 +198,11 @@ mod tests {
             "block_dim4096f_v_proj", kvd, kt, kv_nt, &t0, "V", &mut gc).await;
         eprintln!("[{:.1}s] Step 2c: V complete", t0.elapsed().as_secs_f64());
 
+        // 중간 출력 측정 (F-27): 프로젝션 결과를 RoPE 적용 전에 비교
+        rngd_tcp_kernel_dev::report_measure("block_dim4096f_q", &load_f32_raw("data/block_dim4096f_stage_q.bin"), &q);
+        rngd_tcp_kernel_dev::report_measure("block_dim4096f_k", &load_f32_raw("data/block_dim4096f_stage_k.bin"), &k);
+        rngd_tcp_kernel_dev::report_measure("block_dim4096f_v", &load_f32_raw("data/block_dim4096f_stage_v.bin"), &v);
+
         // GQA Attention (CPU)
         // === RoPE 적용 ===
         let (rope_cos, rope_sin) = rope_precompute(hd, seq, 500000.0);
@@ -246,10 +258,12 @@ mod tests {
             }}
         }
         eprintln!("[{:.1}s] Step 3: GQA (CPU)", t0.elapsed().as_secs_f64());
+        rngd_tcp_kernel_dev::report_measure("block_dim4096f_attn", &load_f32_raw("data/block_dim4096f_stage_attn.bin"), &attn_out);
 
         // O proj (16Kt×8Nt)
         let attn_proj = kn_tiled_gemm(&mut ctx, &attn_out, seq, dim,
             "block_dim4096f_o_proj", dim, kt, q_nt, &t0, "O", &mut gc).await;
+        rngd_tcp_kernel_dev::report_measure("block_dim4096f_o", &load_f32_raw("data/block_dim4096f_stage_o.bin"), &attn_proj);
 
         let h1 = vadd(&x_f32, &attn_proj);
         let normed2 = rmsnorm_cpu(&h1, &norm2_w, dim, eps);
@@ -260,6 +274,8 @@ mod tests {
             "block_dim4096f_ffn_gate", hidden, kt, gate_nt, &t0, "gate", &mut gc).await;
         let up = kn_tiled_gemm(&mut ctx, &normed2, seq, dim,
             "block_dim4096f_ffn_up", hidden, kt, gate_nt, &t0, "up", &mut gc).await;
+        rngd_tcp_kernel_dev::report_measure("block_dim4096f_gate", &load_f32_raw("data/block_dim4096f_stage_gate.bin"), &gate);
+        rngd_tcp_kernel_dev::report_measure("block_dim4096f_up", &load_f32_raw("data/block_dim4096f_stage_up.bin"), &up);
 
         let ffn_mid = emul(&silu_cpu(&gate), &up);
         eprintln!("[{:.1}s] Step 8: SiLU + mul", t0.elapsed().as_secs_f64());
@@ -267,6 +283,7 @@ mod tests {
         // FFN down (32Kt×8Nt)
         let down = kn_tiled_gemm(&mut ctx, &ffn_mid, seq, hidden,
             "block_dim4096f_ffn_down", dim, down_kt, down_nt, &t0, "down", &mut gc).await;
+        rngd_tcp_kernel_dev::report_measure("block_dim4096f_down", &load_f32_raw("data/block_dim4096f_stage_down.bin"), &down);
 
         let output = vadd(&h1, &down);
         eprintln!("[{:.1}s] Step 10: Done (total GEMM={})", t0.elapsed().as_secs_f64(), gc);

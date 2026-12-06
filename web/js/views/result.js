@@ -204,7 +204,7 @@ function level3Card(v) {
           h("td", { class: "num" }, r.rel !== undefined && r.rel !== null ? [`상대 ${fmt.pct(r.rel)}`, h("span", { class: "small" }, `최대 ${fmt.num(r.diff)}`)] : fmt.num(r.diff)),
           h("td", {}, r.status === "SKIP" ? h("span", { class: "badge warn" }, icon("warn"), "검증 안 됨") : badge(r.ok))))))),
       h("p", { class: "small", style: "margin:10px 0 0" },
-        "변환 규칙 레지스트리의 계열별 기준(상대 오차 elementwise 1%, contraction 5%)으로, 기대값 전체 원소의 최대 오차를 기대값 최대 절댓값으로 나눈 값을 판정합니다. 커널 실행 전 기준 데이터 체크섬을 확인하며, 커널이 없는 모듈은 통과로 세지 않습니다. 행 위에 마우스를 올리면 판정 근거가 보입니다."));
+        "변환 규칙 레지스트리의 계열별 기준(상대 오차 elementwise 0.1%, contraction 5%)으로, 기대값 전체 원소의 최대 오차를 기대값 최대 절댓값으로 나눈 값을 판정합니다. 커널 실행 전 기준 데이터 체크섬을 확인하며, 커널이 없는 모듈은 통과로 세지 않습니다. 행 위에 마우스를 올리면 판정 근거가 보입니다."));
   }
 
   return h("div", { class: "card" }, head,

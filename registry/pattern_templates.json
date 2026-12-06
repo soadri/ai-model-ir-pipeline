@@ -74,11 +74,11 @@
     ],
     "context": {
      "external_sources": [
-      "other"
+      "const"
      ],
      "input_sources": [
       "rngd",
-      "other"
+      "const"
      ]
     }
    },
@@ -94,11 +94,11 @@
     ],
     "context": {
      "external_sources": [
-      "other"
+      "const"
      ],
      "input_sources": [
       "rngd",
-      "other"
+      "const"
      ]
     }
    },
@@ -302,10 +302,10 @@
     "predecessors": [],
     "context": {
      "external_sources": [
-      "other"
+      "rngd"
      ],
      "input_sources": [
-      "other"
+      "rngd"
      ]
     }
    },
@@ -319,11 +319,11 @@
     ],
     "context": {
      "external_sources": [
-      "other"
+      "rngd"
      ],
      "input_sources": [
       "rngd",
-      "other"
+      "rngd"
      ]
     }
    }
@@ -356,11 +356,11 @@
     "context": {
      "external_sources": [
       "arg",
-      "other"
+      "rngd"
      ],
      "input_sources": [
       "arg",
-      "other"
+      "rngd"
      ]
     }
    }
@@ -401,16 +401,17 @@
     "op_type": "rngd.gemm",
     "op_attr": "",
     "successors": [
-     1
+     1,
+     2
     ],
     "predecessors": [],
     "context": {
      "external_sources": [
-      "other",
+      "rngd",
       "const"
      ],
      "input_sources": [
-      "other",
+      "rngd",
       "const"
      ]
     }
@@ -426,11 +427,8 @@
      0
     ],
     "context": {
-     "external_sources": [
-      "other"
-     ],
      "input_sources": [
-      "other"
+      "rngd"
      ]
     }
    },
@@ -439,19 +437,16 @@
     "op_type": "rngd.elementwise",
     "op_attr": "mul",
     "successors": [
-     4,
-     3
+     4
     ],
     "predecessors": [
+     0,
      1
     ],
     "context": {
-     "external_sources": [
-      "other"
-     ],
      "input_sources": [
       "rngd",
-      "other"
+      "rngd"
      ]
     }
    },
@@ -462,16 +457,14 @@
     "successors": [
      4
     ],
-    "predecessors": [
-     2
-    ],
+    "predecessors": [],
     "context": {
      "external_sources": [
-      "other",
+      "rngd",
       "const"
      ],
      "input_sources": [
-      "other",
+      "rngd",
       "const"
      ]
     }
@@ -488,12 +481,9 @@
      3
     ],
     "context": {
-     "external_sources": [
-      "other"
-     ],
      "input_sources": [
       "rngd",
-      "other"
+      "rngd"
      ]
     }
    },
@@ -507,11 +497,10 @@
     ],
     "context": {
      "external_sources": [
-      "other",
       "const"
      ],
      "input_sources": [
-      "other",
+      "rngd",
       "const"
      ]
     }
@@ -544,10 +533,10 @@
     "predecessors": [],
     "context": {
      "external_sources": [
-      "other"
+      "rngd"
      ],
      "input_sources": [
-      "other"
+      "rngd"
      ]
     }
    }
@@ -579,10 +568,10 @@
     "predecessors": [],
     "context": {
      "external_sources": [
-      "other"
+      "rngd"
      ],
      "input_sources": [
-      "other"
+      "rngd"
      ]
     }
    }
@@ -640,11 +629,8 @@
      0
     ],
     "context": {
-     "external_sources": [
-      "other"
-     ],
      "input_sources": [
-      "other"
+      "rngd"
      ]
     }
    },
@@ -658,11 +644,10 @@
     ],
     "context": {
      "external_sources": [
-      "other",
       "const"
      ],
      "input_sources": [
-      "other",
+      "rngd",
       "const"
      ]
     }
@@ -719,18 +704,14 @@
     "op_type": "rngd.elementwise",
     "op_attr": "gelu",
     "successors": [
-     3,
-     2
+     3
     ],
     "predecessors": [
      0
     ],
     "context": {
-     "external_sources": [
-      "other"
-     ],
      "input_sources": [
-      "other"
+      "rngd"
      ]
     }
    },
@@ -741,9 +722,7 @@
     "successors": [
      3
     ],
-    "predecessors": [
-     1
-    ],
+    "predecessors": [],
     "context": {
      "external_sources": [
       "other",
@@ -767,12 +746,9 @@
      2
     ],
     "context": {
-     "external_sources": [
-      "other"
-     ],
      "input_sources": [
       "rngd",
-      "other"
+      "rngd"
      ]
     }
    },
@@ -786,11 +762,10 @@
     ],
     "context": {
      "external_sources": [
-      "other",
       "const"
      ],
      "input_sources": [
-      "other",
+      "rngd",
       "const"
      ]
     }
@@ -847,18 +822,14 @@
     "op_type": "rngd.elementwise",
     "op_attr": "relu",
     "successors": [
-     3,
-     2
+     3
     ],
     "predecessors": [
      0
     ],
     "context": {
-     "external_sources": [
-      "other"
-     ],
      "input_sources": [
-      "other"
+      "rngd"
      ]
     }
    },
@@ -869,9 +840,7 @@
     "successors": [
      3
     ],
-    "predecessors": [
-     1
-    ],
+    "predecessors": [],
     "context": {
      "external_sources": [
       "other",
@@ -895,12 +864,9 @@
      2
     ],
     "context": {
-     "external_sources": [
-      "other"
-     ],
      "input_sources": [
       "rngd",
-      "other"
+      "rngd"
      ]
     }
    },
@@ -914,11 +880,10 @@
     ],
     "context": {
      "external_sources": [
-      "other",
       "const"
      ],
      "input_sources": [
-      "other",
+      "rngd",
       "const"
      ]
     }

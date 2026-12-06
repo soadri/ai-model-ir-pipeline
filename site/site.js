@@ -220,7 +220,9 @@ const SCALE_ROWS = [
   ["custom_gelu", "사용자 모델 경로", "GELU FFN (GPT-2·BERT), nn.GELU"],
   ["custom_reglu", "사용자 모델 경로", "ReGLU FFN (PaLM), F.relu"],
 ];
-const LIMIT = (name) => (/RMSNorm/.test(name) ? { pct: 1, kind: "elementwise" } : { pct: 5, kind: "contraction" });
+// elementwise 기준은 v0.9.0부터 0.1% (이전 릴리즈는 1%로 판정했으므로 그 릴리즈의 기준으로 표시)
+const atLeast090 = (tag) => { const m = /^v?(\d+)\.(\d+)/.exec(tag || ""); return !!m && (+m[1] > 0 || +m[2] >= 9); };
+const LIMIT = (name, tag) => (/RMSNorm/.test(name) ? { pct: atLeast090(tag) ? 0.1 : 1, kind: "elementwise" } : { pct: 5, kind: "contraction" });
 const badge = (ok) => h("span", { class: ok ? "ok" : "ng" }, ok ? "통과" : "실패");
 const pct = (v) => (v === null || v === undefined ? "–" : `${+(+v).toFixed(2)}%`);
 
@@ -252,10 +254,10 @@ function releaseBlock(rel) {
       h("tbody", {}, rows))),
     mid?.modules?.length ? h("div", { class: "tol" },
       h("h4", {}, `Level 3 상대 오차와 허용 기준 (${checks.sim_mid ? "중간 규모" : "기본 규모"})`),
-      h("p", {}, "NPU 시뮬레이터에서 실행한 모듈별 결과를 PyTorch 기준값과 비교한 상대 오차입니다. 막대 끝이 연산 계열별 허용 기준(elementwise 1%, contraction 5%)입니다."),
+      h("p", {}, "NPU 시뮬레이터에서 실행한 모듈별 결과를 PyTorch 기준값과 비교한 상대 오차입니다. 막대 끝이 연산 계열별 허용 기준(elementwise 0.1%, v0.8.x까지 1%; contraction 5%)입니다."),
       h("div", { class: "tol-rows" },
         mid.modules.map((m) => {
-          const lim = LIMIT(m.name);
+          const lim = LIMIT(m.name, rel.tag);
           const w = Math.min(100, ((m.rel || 0) / lim.pct) * 100);
           return h("div", { class: "tol-row" },
             h("span", { class: "name" }, m.name, h("small", {}, `${lim.kind}, 기준 ${lim.pct}%`)),
