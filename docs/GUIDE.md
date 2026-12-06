@@ -102,7 +102,7 @@ Level 3는 연산 결과의 정합성을 확인하는 단계이며, 실제 NPU�
 <!-- tolerance-table: tests/invariants.py가 레지스트리 값과 대조합니다 -->
 | 연산 계열 | 상대 허용 오차 | 분모 하한 | 해당 검증 |
 |:--|--:|--:|:--|
-| elementwise | 1% | 0.001 | RMSNorm, 활성화 함수(GELU, ReLU, SiLU), 원소 단위 연산 |
+| elementwise | 0.1% | 0.001 | RMSNorm, 활성화 함수(GELU, ReLU, SiLU), 원소 단위 연산 (f32 실행, 실측 오차 상대 1e-7 수준) |
 | reduce | 1% | 0.001 | 축소 연산 |
 | contraction | 5% | 0.01 | 행렬 곱(Linear), FFN, Attention, Decoder Layer |
 | layout | 0% | 0 | 전치, 확장 (오차 0) |

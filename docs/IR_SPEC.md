@@ -244,7 +244,7 @@ NPU 특화 IR 변환과 복합 패턴 식별이 끝난 뒤, 식별 결과와 실
 | 연산 계열 | 항목 | 실행 데이터 타입 | 허용 오차 |
 |:--|:--|:--|:--|
 | contraction | gemm, batch_gemm, gemv, dot_product | bf16 | 상대 오차 5% 이하 (분모 하한 0.01) |
-| elementwise | add, sub, mul, div, exp, log, sqrt, rsqrt, tanh, sin, cos, erf, pow2, sigmoid, silu, negf, gelu, relu | f32 | 상대 오차 1% 이하 (분모 하한 0.001) |
+| elementwise | add, sub, mul, div, exp, log, sqrt, rsqrt, tanh, sin, cos, erf, pow2, sigmoid, silu, negf, gelu, relu | f32 | 상대 오차 0.1% 이하 (분모 하한 0.001) |
 | reduce | reduce_sum, reduce_max | f32 | 상대 오차 1% 이하 (분모 하한 0.001) |
 | layout | transpose, broadcast | f32 | 값이 정확히 같아야 함 |
 

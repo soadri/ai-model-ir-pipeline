@@ -76,6 +76,29 @@ class VerifyResult:
         return sum(1 for c in self.checks if not c.passed)
 
 
+
+def _level25_check(module, example_input, linalg_output, ref_output) -> VerifyCheck:
+    """변환된 NPU 특화 IR을 명세대로 해석 실행(rngd_interp)해 표준 IR(linalg) 실행 결과와 비교한다.
+    연산 대응·속성·상수가 하나라도 틀리면 값이 달라져 실패한다. 해석할 수 없으면 통과가 아니라 실패다."""
+    from . import rngd_interp
+    name = "NPU 특화 IR 수치 의미 (Level 2.5)"
+    basis = "linalg IR 실행 결과(RefBackend)" if linalg_output is not None else "PyTorch 출력(RefBackend 실행 실패로 대체)"
+    reference = linalg_output if linalg_output is not None else ref_output.detach().numpy()
+    detail = ("변환된 NPU 특화 IR(rngd.* 연산)을 IR_SPEC.md의 정의대로 numpy(f64)로 실행해 " + basis +
+              "와 비교. 변환 규칙의 잘못된 대응(예: 덧셈→뺄셈), 빠진 속성(예: transpose_rhs), 빠진 상수를 숫자로 찾음")
+    try:
+        outs, info = rngd_interp.interpret(module, [example_input.detach().numpy()])
+    except rngd_interp.InterpError as e:
+        return VerifyCheck(name=name, passed=False, expected=f"상대 오차 ≤ {rngd_interp.REL_TOL * 100:g}%",
+                           actual=f"해석 실패: {e}", detail=detail)
+    except Exception as e:  # noqa: BLE001 — 해석기 내부 오류도 통과로 세지 않음
+        return VerifyCheck(name=name, passed=False, expected=f"상대 오차 ≤ {rngd_interp.REL_TOL * 100:g}%",
+                           actual=f"해석 오류: {type(e).__name__}: {str(e)[:120]}", detail=detail)
+    r = rngd_interp.compare(outs[0], reference)
+    n_rngd = sum(v for k, v in info.ops_evaluated.items() if k.startswith("rngd."))
+    return VerifyCheck(name=name, passed=r["passed"], expected=f"상대 오차 ≤ {rngd_interp.REL_TOL * 100:g}% ({basis})",
+                       actual=f"{r['reason']}, rngd 연산 {n_rngd}개 실행", detail=detail)
+
 def verify_transform(model, example_input, model_name="model", expect=None):
     """expect: 기본 모델처럼 결과를 알고 있는 경우의 기대값 {coverage_pct, unknown, fusion}.
     주어지면 커버리지·미분류·복합 패턴 항목을 기대값과의 일치로 판정한다(2차 자체 점검 F-16).
@@ -139,6 +162,7 @@ def verify_transform(model, example_input, model_name="model", expect=None):
         # RefBackend 입력 형식: numpy array
         input_np = example_input.numpy()
         backend_output = loaded.forward(input_np)
+        linalg_output = np.asarray(backend_output)
 
         # numpy → torch로 변환해서 비교
         if isinstance(backend_output, np.ndarray):
@@ -198,6 +222,9 @@ def verify_transform(model, example_input, model_name="model", expect=None):
             marker_summary={}, dataflow_nodes=0, dataflow_edges=0,
             fusion_groups=[], checks=checks,
         )
+
+    # ── Step 4.5: NPU 특화 IR 수치 의미 (Level 2.5, 2차 자체 점검 F-15) ──
+    checks.append(_level25_check(module, example_input, locals().get("linalg_output"), ref_output))
 
     # ── Step 5: 변환 후 스냅샷 ──
     ops_after = _list_op_names(module.operation)

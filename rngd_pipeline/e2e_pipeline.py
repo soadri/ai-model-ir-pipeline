@@ -15,6 +15,7 @@ import torch
 import torch_mlir
 from torch_mlir.ir import (
     Context, Module, Operation, InsertionPoint, StringAttr, RankedTensorType, FloatAttr, IntegerAttr,
+    DenseElementsAttr,
 )
 
 
@@ -225,6 +226,95 @@ def _match_relu(body_block) -> bool:
         return False
 
 
+
+# ── 이항 원소 연산의 피연산자 확인 (v0.9.0, 2차 자체 점검 F-32) ───────────────────
+# torch-mlir는 스칼라 상수와의 연산(예: RMSNorm의 /dim, +eps, Attention의 ×scale)을 「입력 1개 + 빈 출력
+# 텐서(tensor.empty)」 generic의 본문에서 상수를 직접 읽는 식(divf %in, %cst)으로 표현한다. v0.8.x까지는
+# 이 출력 텐서를 두 번째 피연산자로 써서 상수 값이 NPU 특화 IR에서 사라졌다. 이제 본문의 실제 피연산자를
+# 확인해, 상수면 그 값으로 채운 상수 텐서를, 출력 누적값이면 출력 텐서를 피연산자로 쓰고, 어느 쪽도 아니면
+# 변환하지 않는다.
+
+def _scalar_const(v):
+    """스칼라 상수 Value의 값 (arith.constant, 형 변환 truncf·extf 통과). 상수가 아니면 None."""
+    owner = v.owner
+    if not hasattr(owner, "operation"):
+        return None
+    name = owner.operation.name
+    if name in ("arith.truncf", "arith.extf"):
+        inner = _scalar_const(owner.operands[0])
+        if inner is None:
+            return None
+        import numpy as _np
+        return float(_np.float32(inner)) if name == "arith.truncf" else inner
+    if name == "arith.constant":
+        try:
+            return FloatAttr(owner.attributes["value"]).value
+        except (KeyError, ValueError, TypeError):
+            return None
+    return None
+
+
+def _binary_operand_roles(body_block, arith_op_name):
+    """본문의 이항 연산 피연산자 역할: ("in0"|"in1"|"out"|("const", 값), ...) 두 개. 해석 불가면 None.
+    본문은 「상수·형 변환 → 이항 연산 하나 → yield(그 결과)」여야 한다."""
+    ops = list(body_block.operations)
+    bins = [o for o in ops if o.operation.name == arith_op_name]
+    if len(bins) != 1 or ops[-1].operation.name != "linalg.yield" or len(ops[-1].operands) != 1:
+        return None
+    b = bins[0]
+    if ops[-1].operands[0] != b.results[0]:
+        return None
+    args = list(body_block.arguments)
+    roles = []
+    for v in b.operands:
+        if v in args:
+            roles.append(("in%d" % args.index(v)) if args.index(v) < len(args) - 1 else "out")
+        else:
+            c = _scalar_const(v)
+            if c is None:
+                return None
+            roles.append(("const", c))
+    return roles
+
+
+def _maps_numpy_broadcastable(op) -> bool:
+    """입력 indexing map이 IR_SPEC 4.5절의 방송 규칙(뒤쪽 축 정렬, 크기 1 축 늘리기)과 같은지 확인.
+    출력 map은 항등이어야 하고, 입력은 출력의 뒤쪽 축에 순서대로 대응하거나 상수 0(크기 1)이어야 한다."""
+    try:
+        maps = [str(m) for m in op.attributes["indexing_maps"]]
+        n_out = len(op.results)
+        parsed = []
+        for m in maps:
+            mm = re.search(r"\(([^)]*)\)\s*->\s*\(([^)]*)\)", m)
+            parsed.append(([d.strip() for d in mm.group(1).split(",") if d.strip()],
+                           [r.strip() for r in mm.group(2).split(",") if r.strip()]))
+        dims = parsed[0][0]
+        for _, res in parsed[-n_out:]:
+            if res != dims:
+                return False
+        for k, (_, res) in enumerate(parsed[:-n_out]):
+            shape = list(RankedTensorType(op.operands[k].type).shape)
+            tail = dims[len(dims) - len(res):]
+            for j, (r, d) in enumerate(zip(res, tail)):
+                if r == d:
+                    continue
+                if r == "0" and shape[j] == 1:
+                    continue
+                return False
+        return True
+    except (KeyError, AttributeError, ValueError, TypeError):
+        return False
+
+
+def _splat_const(result_type, value, loc):
+    """result_type 모양을 value로 채운 arith.constant (현재 삽입 위치에 생성)."""
+    elem = RankedTensorType(result_type).element_type
+    with loc:
+        attr = DenseElementsAttr.get_splat(result_type, FloatAttr.get(elem, value))
+        return Operation.create("arith.constant", results=[result_type], attributes={"value": attr},
+                                loc=loc).results[0]
+
+
 @dataclass
 class RngdSpec:
     family: Literal["elementwise", "contraction", "reduce", "layout"]
@@ -369,7 +459,11 @@ def rewrite_to_rngd(module: Module):
         if num_ins == 2 and len(binary_ops_present) == 1 and not unary_ops_present:
             arith_op_name = binary_ops_present[0]
             rngd_op_name = ARITH_BINARY_OPS[arith_op_name]
-            lhs, rhs = op.operands[0], op.operands[1]
+            roles = _binary_operand_roles(body_block, arith_op_name)
+            # 본문이 두 입력을 그대로 계산해야 함 (순서가 바뀐 경우도 반영). 방송은 명세 규칙과 같아야 함
+            if roles not in (["in0", "in1"], ["in1", "in0"]) or not _maps_numpy_broadcastable(op):
+                return False
+            lhs, rhs = (op.operands[0], op.operands[1]) if roles == ["in0", "in1"] else (op.operands[1], op.operands[0])
             result_type = op.results[0].type
             shape = list(RankedTensorType(result_type).shape)
 
@@ -403,17 +497,29 @@ def rewrite_to_rngd(module: Module):
         if num_ins == 1 and len(binary_ops_present) == 1 and not unary_ops_present:
             arith_op_name = binary_ops_present[0]
             rngd_op_name = ARITH_BINARY_OPS[arith_op_name]
-            lhs = op.operands[0]            # ins[0] — 실제 입력
-            rhs = op.operands[1]            # outs[0] init — pre-filled 상수/텐서
             result_type = op.results[0].type
             shape = list(RankedTensorType(result_type).shape)
+            roles = _binary_operand_roles(body_block, arith_op_name)
+            if roles is None or "in0" not in roles or not _maps_numpy_broadcastable(op):
+                return False
+            other = roles[1] if roles[0] == "in0" else roles[0]
+            if other == "out":
+                # 출력 누적값을 실제로 읽는 경우: 출력 텐서가 값으로 채워져 있어야 함 (빈 텐서면 변환하지 않음)
+                init_owner = op.operands[1].owner
+                if hasattr(init_owner, "operation") and init_owner.operation.name == "tensor.empty":
+                    return False
+            elif not (isinstance(other, tuple) and other[0] == "const"):
+                return False
 
             _cur["ann_before"] = [
-                (arith_op_name, f'broadcast 연산 감지 → rngd.elementwise op="{rngd_op_name}" (outs init가 두 번째 피연산자)'),
-                ("linalg.generic", "broadcast binary — ins(1) + outs(1) 구조가 rngd.elementwise로 대체됨"),
+                (arith_op_name, f'상수·출력값과의 연산 감지 → rngd.elementwise op="{rngd_op_name}"'
+                                + (f" (상수 {other[1]:g})" if isinstance(other, tuple) else " (outs 값이 피연산자)")),
+                ("linalg.generic", "입력 1개 + 상수(또는 출력값) 구조가 rngd.elementwise로 대체됨"),
             ]
 
             with InsertionPoint(op):
+                second = _splat_const(result_type, other[1], op.location) if isinstance(other, tuple) else op.operands[1]
+                lhs, rhs = (op.operands[0], second) if roles[0] == "in0" else (second, op.operands[0])
                 new_op = Operation.create(
                     "rngd.elementwise",
                     results=[result_type],
@@ -425,7 +531,7 @@ def rewrite_to_rngd(module: Module):
             op.erase()
 
             _cur["ann_after"] = [
-                ("rngd.elementwise", f'broadcast binary — op="{rngd_op_name}" (outs init 흡수)'),
+                ("rngd.elementwise", f'op="{rngd_op_name}" — 상수는 같은 값으로 채운 상수 텐서(arith.constant)로 전달'),
             ]
             _cur["spec"] = RngdSpec(family="elementwise", rngd_op=rngd_op_name, shape=shape)
             return True

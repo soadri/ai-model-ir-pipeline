@@ -107,9 +107,13 @@ def main() -> int:
           "contraction 상대 4.99% → 통과")
     check(not judge("attn_dim64", parse_measures(measure("attn_dim64", 0.300049, 0.3496))["attn_dim64"]).passed,
           "M-07 +0.3 사례(상대 85.8%) → 실패")
-    check(not judge("gelu", parse_measures(measure("gelu", 0.011, 1.0))["gelu"]).passed, "elementwise 상대 1.1% → 실패")
+    check(not judge("gelu", parse_measures(measure("gelu", 0.0011, 1.0))["gelu"]).passed, "elementwise 상대 0.11% → 실패")
+    check(not judge("gelu", parse_measures(measure("gelu", 0.0087, 1.0))["gelu"]).passed,
+          "M-05 입력 A 사례(GELU 상수 0.5→0.49, 상대 0.87%) → 실패 (F-31 회귀)")
+    check(judge("gelu", parse_measures(measure("gelu", 1.1920929e-7, 1.0619164))["gelu"]).passed,
+          "f32 커널 실측 오차(상대 1.1e-7) → 통과")
     check(judge("relu", parse_measures(measure("relu", 0.0, 0.0))["relu"]).passed, "기대값이 모두 0이고 오차 0 → 통과 (분모 하한)")
-    check(not judge("relu", parse_measures(measure("relu", 1e-4, 0.0))["relu"]).passed, "기대값 0, 오차 1e-4 → 실패 (분모 하한 0.001의 1%)")
+    check(not judge("relu", parse_measures(measure("relu", 1e-4, 0.0))["relu"]).passed, "기대값 0, 오차 1e-4 → 실패 (분모 하한 0.001의 0.1%)")
     check(not judge_kernel_output("ffn_dim64", True, "max_diff=0.01 ref_max=1.0").passed, "측정값 줄 없음 → 실패")
     check(not judge_kernel_output("ffn_dim64", True, measure("ffn_dim64", 0.0, 1.0, n=64, n_c=8)).passed,
           "일부 원소만 비교(M-06c 유형) → 실패")

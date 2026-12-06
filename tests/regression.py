@@ -9,6 +9,7 @@
 3. 돌연변이 M-02(rsqrt 변환 규칙 삭제): 기본 모델 Level 1-2가 실패해야 함 (F-16)
 4. 사용자 모델에 시험할 수 없는 Linear가 섞이면 「부분 검증」이고 all_passed가 아님 (F-19)
 5. torch.relu로 쓴 활성화 함수는 「검증 안 됨」으로 드러남 (F-19·F-24)
+6. 돌연변이 M-01(덧셈→뺄셈 대응)·M-03(transpose_rhs 누락)·M-13(상수 값 변경)은 Level 2.5가 실패해야 함 (F-15·F-32)
 """
 from __future__ import annotations
 
@@ -134,6 +135,68 @@ def main(argv: list[str]) -> int:
             t["math.rsqrt"] = v
     failed = [c["name"] for c in mut["checks"] if not c["passed"]]
     check(not mut["all_passed"], f"rsqrt 규칙 삭제: Level 1-2 {mut['pass_count']}/{len(mut['checks'])}, 실패 {failed}")
+
+    print("6. NPU 특화 IR 의미 돌연변이 → Level 2.5 실패 (F-15·F-32)")
+    import rngd_pipeline.verify_transform as vt
+    L25 = "NPU 특화 IR 수치 의미 (Level 2.5)"
+
+    def level25(res):
+        return next((c for c in res["checks"] if c["name"] == L25), None)
+
+    c = level25(base)
+    check(c is not None and c["passed"], f"원래 규칙: Level 2.5 통과", c["actual"] if c else "항목 없음")
+
+    def run_with_rewrite(post):
+        orig = vt.rewrite_to_rngd
+
+        def mutated(module):
+            out = orig(module)
+            post(module)
+            return out
+        vt.rewrite_to_rngd = mutated
+        try:
+            return preset_verify.run_level12("sim_small")
+        finally:
+            vt.rewrite_to_rngd = orig
+
+    def walk(module):
+        stack = [module.operation]
+        while stack:
+            o = stack.pop()
+            yield o
+            for r in o.regions:
+                for b in r.blocks:
+                    stack.extend(x.operation for x in b.operations)
+
+    e2e.ARITH_BINARY_OPS["arith.addf"] = "sub"
+    try:
+        mut = preset_verify.run_level12("sim_small")
+    finally:
+        e2e.ARITH_BINARY_OPS["arith.addf"] = "add"
+    c = level25(mut)
+    check(c is not None and not c["passed"], "M-01 덧셈→뺄셈 대응: Level 2.5 실패" + (f" — {c['actual'][:90]}" if c else ""), c["actual"] if c else "항목 없음")
+
+    def drop_transpose(module):
+        for o in walk(module):
+            if o.name == "rngd.gemm" and "transpose_rhs" in o.attributes:
+                del o.attributes["transpose_rhs"]
+    c = level25(run_with_rewrite(drop_transpose))
+    check(c is not None and not c["passed"], "M-03 transpose_rhs 누락: Level 2.5 실패" + (f" — {c['actual'][:90]}" if c else ""), c["actual"] if c else "항목 없음")
+
+    def change_const(module):
+        from torch_mlir.ir import DenseElementsAttr, FloatAttr, RankedTensorType
+        for o in walk(module):
+            if o.name == "rngd.elementwise" and str(o.attributes["op"]) == '"div"':
+                src = o.operands[1].owner
+                if hasattr(src, "operation") and src.operation.name == "arith.constant":
+                    ty = o.operands[1].type
+                    with o.location:
+                        src.operation.attributes["value"] = DenseElementsAttr.get_splat(
+                            ty, FloatAttr.get(RankedTensorType(ty).element_type, 17.0))
+                    return
+    c = level25(run_with_rewrite(change_const))
+    check(c is not None and not c["passed"], "M-13 상수 값 변경(RMSNorm 평균 ÷16→÷17): Level 2.5 실패" + (f" — {c['actual'][:90]}" if c else ""),
+          c["actual"] if c else "항목 없음")
 
     print("4·5. 사용자 모델 Level 3 집계 (부분 검증)")
     from rngd_pipeline.custom_npu_verify import verify_custom_model_full
