@@ -76,6 +76,14 @@ INSERT INTO "judgment_targets" VALUES('ffn_dim64','FFN','contraction','pilot_gol
 INSERT INTO "judgment_targets" VALUES('attn_dim64','Attention','contraction','pilot_golden_attn_dim64','attn_dim64_*.bin','중간 규모 — dim 64 GQA 모델 구성 (seq 8 × dim 64, 헤드 8, KV 헤드 2)');
 INSERT INTO "judgment_targets" VALUES('block_dim64','Full Block','contraction','pilot_golden_block_dim64','block_dim64_*.bin','중간 규모 — dim 64 GQA Decoder Layer 구성 (seq 8 × dim 64)');
 INSERT INTO "judgment_targets" VALUES('block_dim4096f','Full Decoder Layer','contraction','pilot_golden_block_dim4096f','block_dim4096f_*.bin','실규모 — Llama-3.1 8B Decoder Layer 구성 (seq 8 × dim 4096, RoPE·인과 마스크), 운영판 데이터');
+INSERT INTO "judgment_targets" VALUES('block_dim4096f_q','Full Decoder Layer · q 프로젝션','contraction','pilot_golden_block_dim4096f','block_dim4096f_*.bin','실규모 중간 출력 [8, 4096] — 기준: kernels/tools/gen_dim4096f_stages.py (운영판 데이터에서 f64 계산)');
+INSERT INTO "judgment_targets" VALUES('block_dim4096f_k','Full Decoder Layer · k 프로젝션','contraction','pilot_golden_block_dim4096f','block_dim4096f_*.bin','실규모 중간 출력 [8, 1024] — 기준: kernels/tools/gen_dim4096f_stages.py (운영판 데이터에서 f64 계산)');
+INSERT INTO "judgment_targets" VALUES('block_dim4096f_v','Full Decoder Layer · v 프로젝션','contraction','pilot_golden_block_dim4096f','block_dim4096f_*.bin','실규모 중간 출력 [8, 1024] — 기준: kernels/tools/gen_dim4096f_stages.py (운영판 데이터에서 f64 계산)');
+INSERT INTO "judgment_targets" VALUES('block_dim4096f_attn','Full Decoder Layer · Attention 출력 (출력 프로젝션 전)','contraction','pilot_golden_block_dim4096f','block_dim4096f_*.bin','실규모 중간 출력 [8, 4096] — 기준: kernels/tools/gen_dim4096f_stages.py (운영판 데이터에서 f64 계산)');
+INSERT INTO "judgment_targets" VALUES('block_dim4096f_o','Full Decoder Layer · 출력 프로젝션','contraction','pilot_golden_block_dim4096f','block_dim4096f_*.bin','실규모 중간 출력 [8, 4096] — 기준: kernels/tools/gen_dim4096f_stages.py (운영판 데이터에서 f64 계산)');
+INSERT INTO "judgment_targets" VALUES('block_dim4096f_gate','Full Decoder Layer · FFN gate','contraction','pilot_golden_block_dim4096f','block_dim4096f_*.bin','실규모 중간 출력 [8, 14336] — 기준: kernels/tools/gen_dim4096f_stages.py (운영판 데이터에서 f64 계산)');
+INSERT INTO "judgment_targets" VALUES('block_dim4096f_up','Full Decoder Layer · FFN up','contraction','pilot_golden_block_dim4096f','block_dim4096f_*.bin','실규모 중간 출력 [8, 14336] — 기준: kernels/tools/gen_dim4096f_stages.py (운영판 데이터에서 f64 계산)');
+INSERT INTO "judgment_targets" VALUES('block_dim4096f_down','Full Decoder Layer · FFN down','contraction','pilot_golden_block_dim4096f','block_dim4096f_*.bin','실규모 중간 출력 [8, 4096] — 기준: kernels/tools/gen_dim4096f_stages.py (운영판 데이터에서 f64 계산)');
 INSERT INTO "judgment_targets" VALUES('gemm','Linear','contraction','pilot_golden_ffn_gate',NULL,'사용자 모델 (입력 주입)');
 INSERT INTO "judgment_targets" VALUES('gelu','GELU','elementwise','custom_verify_gelu',NULL,'사용자 모델 (입력 주입)');
 INSERT INTO "judgment_targets" VALUES('relu','ReLU','elementwise','custom_verify_relu',NULL,'사용자 모델 (입력 주입)');

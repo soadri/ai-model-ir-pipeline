@@ -4,7 +4,7 @@
     python tests/invariants.py
 
 판정 기준이 한 곳(레지스트리)에만 있고, 문서와 같으며, 커널이 판정하지 않고, 판정 함수가 실패를
-기본값으로 하는지 확인한다. 하나라도 어기면 종료 코드 1로 끝나 CI가 실패한다.
+기본값으로 하는지 확인한다. v0.9.0부터 사용자 코드 컨테이너 격리 설정(F-20)도 확인한다. 하나라도 어기면 종료 코드 1로 끝나 CI가 실패한다.
 """
 from __future__ import annotations
 
@@ -128,7 +128,7 @@ def main() -> int:
 
     print("5. 기준 데이터 체크섬 (F-18, M-07·M-08 회귀)")
     for t, info in sorted(targets.items()):
-        if info["data_globs"] and t != "block_dim4096f":   # 실규모 데이터는 저장소에 없음
+        if info["data_globs"] and info["kernel_bin"] != "pilot_golden_block_dim4096f":   # 실규모 데이터는 저장소에 없음
             r = data_integrity.verify(info["data_globs"])
             check(r["ok"], f"{t}: {r['reason']}")
     r = data_integrity.verify(targets["block_dim4096f"]["data_globs"])
@@ -157,6 +157,28 @@ def main() -> int:
     for rel in ("README.md", "docs/GUIDE.md", "docs/BUILD.md", "examples/README.md", "docker-compose.yml", "site/index.html"):
         tags = set(re.findall(r"ai-model-ir-pipeline:(\d+\.\d+)\b", (ROOT / rel).read_text(encoding="utf-8")))
         check(tags == {minor}, f"{rel}: 이미지 태그 {sorted(tags) or '없음'} = {minor}")
+
+    print("7. 사용자 코드 컨테이너 격리 (F-20): 격리 옵션, 호스트 폴더 연결 없음, 실패 기본값")
+    from server.services import custom_convert as cc
+    cmd = cc.sandbox_command("rngd-custom-test")
+    joined = " ".join(cmd)
+    for need in ("--rm", "--network none", "--cap-drop ALL", "--security-opt no-new-privileges", "--pids-limit", "--memory"):
+        check(need in joined, f"격리 옵션 {need}")
+    check(not any(a in ("-v", "--volume", "--mount", "--privileged") or a.startswith(("--volume=", "--mount=")) for a in cmd),
+          "호스트 폴더 연결·특권 모드 없음")
+    check(cmd[cmd.index("--network") + 1] == "none", "네트워크 없음")
+    saved = {k: os.environ.get(k) for k in ("RNGD_CUSTOM_SANDBOX", "RNGD_DOCKER_BIN")}
+    try:
+        os.environ["RNGD_CUSTOM_SANDBOX"] = "docker"
+        os.environ["RNGD_DOCKER_BIN"] = "/nonexistent/docker"
+        r = cc.run_isolated("x = 1", timeout=10)
+        check("error" in r and "실행하지 않았습니다" in r["error"], "docker를 시작할 수 없으면 실행하지 않고 오류 (다른 방식으로 대신 실행 안 함)")
+        os.environ["RNGD_CUSTOM_SANDBOX"] = "contianer"
+        r = cc.run_isolated("x = 1", timeout=10)
+        check("error" in r and "실행하지 않았습니다" in r["error"], "격리 방식 값이 잘못되면 실행하지 않고 오류")
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
 
     print(f"\n{'불변식 모두 만족' if not FAILS else f'위반 {len(FAILS)}건: {FAILS}'}")
     return 1 if FAILS else 0

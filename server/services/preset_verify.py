@@ -128,8 +128,20 @@ def _run_level3_full_scale() -> dict:
     """sim_full: 실규모 Decoder Layer 커널 단일 실행 (판정은 다른 규모와 같은 경로)"""
     from rngd_pipeline.level3_judge import run_and_judge
 
-    results, elapsed, output = run_and_judge("pilot_golden_block_dim4096f", ["block_dim4096f"], timeout=600)
+    from rngd_pipeline import registry
+    # 최종 출력과 함께 층 안의 중간 출력 8곳도 판정한다 (2차 자체 점검 F-27). 하나라도 실패하면 모듈 실패.
+    stage_targets = [t for t, info in registry.load_judgment_targets().items()          # 레지스트리 순서 = 계산 순서
+                     if info["kernel_bin"] == "pilot_golden_block_dim4096f" and t != "block_dim4096f"]
+    results, elapsed, output = run_and_judge("pilot_golden_block_dim4096f", ["block_dim4096f", *stage_targets],
+                                             timeout=600)
     j = results["block_dim4096f"]
+    stages = [{"target": t, "module": registry.load_judgment_targets()[t]["module"], "passed": results[t].passed,
+               "rel_err_pct": results[t].rel_err_pct, "max_diff": results[t].max_diff,
+               "n_compared": results[t].n_compared,
+               "judgment": results[t].reason + (" — 중간 출력 기준 데이터가 없습니다. kernels/tools/gen_dim4096f_stages.py로 "
+                                                "만든 뒤 체크섬 목록을 갱신하세요" if "기대값 0개" in results[t].reason else "")}
+              for t in stage_targets]
+    stages_ok = all(s["passed"] for s in stages)
     if output == "TIMEOUT":
         return {"error": "TIMEOUT (600s)", "profile": "sim_full", "all_passed": False, "pass_count": 0, "total": 1}
 
@@ -152,7 +164,8 @@ def _run_level3_full_scale() -> dict:
         "samples": samples,
         "features": {"rope": True, "causal_mask": True, "k_tiling": "K=256", "m_kernel": "M=16"},
     }
-    passed = j.passed
+    passed = j.passed and stages_ok
+    failed_stages = [s["module"].split("· ")[-1] for s in stages if not s["passed"]]
     return {
         "profile": "sim_full",
         "profile_desc": "Llama-3.1 8B 실스케일 (dim=4096, RoPE+CausalMask)",
@@ -169,8 +182,10 @@ def _run_level3_full_scale() -> dict:
             "max_diff": scale_info["max_diff"],
             "rel_err_pct": j.rel_err_pct,
             "pytorch_shape": [1, 8, 4096],
-            "detail": (f"GEMM {scale_info['gemm_count']}회, RoPE+CausalMask, 전체 {j.n_compared or 0}개 원소 비교"),
-            "judgment": j.reason,
+            "detail": (f"GEMM {scale_info['gemm_count']}회, RoPE+CausalMask, 전체 {j.n_compared or 0}개 원소 비교, "
+                       f"중간 출력 {len(stages)}곳 {'모두 통과' if stages_ok else '실패: ' + ', '.join(failed_stages)}"),
+            "judgment": j.reason + ("" if stages_ok else f" / 중간 출력 실패 {len(failed_stages)}곳: {', '.join(failed_stages)}"),
+            "stages": stages,
             "criterion": {"family": j.family, "rel_tol": j.rel_tol, "ref_floor": j.ref_floor},
             "integrity": j.integrity,
             "test_data": _test_data("block_dim4096f"),

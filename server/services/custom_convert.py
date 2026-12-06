@@ -8,8 +8,13 @@
   - 실행 잠금을 먼저 잡은 뒤 실행 (동시 요청이 겹치지 않음)
   - 별도 프로세스에서 실행하고 시간 제한(RNGD_CUSTOM_TIMEOUT, 기본 900초)을 넘으면 프로세스 그룹 종료
   - RNGD_CUSTOM_CODE=0이면 사용자 코드 실행을 끔
-그래도 서버 파일 읽기 등은 막지 못하므로, 외부에 공개하는 서버는 접근 토큰으로 사용자를 제한하고
-컨테이너 격리(1차년도 안 조치 예정)를 적용해야 합니다. CLI(server.cli convert)는 본인 PC에서
+v0.9.0부터 컨테이너 격리를 쓸 수 있습니다(F-20 근본 조치, RNGD_CUSTOM_SANDBOX=docker).
+  - 사용자 코드와 그 분석(Level 1-2, Level 3)을 공개 이미지의 새 컨테이너에서 실행하고 끝나면 지웁니다.
+  - 네트워크 없음, 호스트 폴더 연결 없음, 권한(capability) 모두 제거, 권한 상승 금지, 프로세스 수·메모리·CPU 제한.
+  - 커널은 이미지에 미리 컴파일된 사용자 모델용 커널(custom_verify_*, pilot_golden_ffn_gate)로 실행합니다.
+  - 컨테이너를 시작할 수 없으면 같은 프로세스·별도 프로세스로 대신 실행하지 않고 오류로 끝냅니다(실패 기본값).
+외부에 공개하는 서버는 RNGD_CUSTOM_SANDBOX=docker와 접근 토큰을 함께 쓰십시오. 기본값(process)은 v0.8.0과 같은
+별도 프로세스 실행으로, 서버 파일 읽기를 막지 못합니다. CLI(server.cli convert)는 본인 PC에서
 본인 코드를 실행하는 용도라 같은 프로세스에서 실행합니다.
 """
 from __future__ import annotations
@@ -23,6 +28,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from collections import Counter
 
 from server import storage
@@ -191,7 +197,8 @@ def _mark_uncaptured(level3: dict, rngd_ir: str) -> None:
     level3["summary"] = {**level3.get("summary", {}), **summarize(level3.get("results", []))}
 
 
-def analyze(model, x, code: str, started: float) -> dict:
+def analyze(model, x, code: str, started: float, save: bool = True) -> dict:
+    """save=False면 실행 이력을 저장하지 않고 결과의 _run_record에 담는다 (격리 실행: 호스트가 저장)."""
     """IR 변환과 3단계 검증. 호출하는 쪽에서 실행 잠금을 잡고 있어야 합니다."""
     import torch_mlir
     from torch_mlir.ir import Context, Module
@@ -273,7 +280,7 @@ def analyze(model, x, code: str, started: float) -> dict:
     }
 
     summary = level3.get("summary", {}) if isinstance(level3, dict) else {}
-    storage.save_run({
+    record = {
         "model_name": "커스텀 모델",
         "model_type": "custom",
         "model_sub_type": "user_defined",
@@ -290,7 +297,11 @@ def analyze(model, x, code: str, started: float) -> dict:
         "markers": marker_summary,
         "rngd_ir": filter_dense_constants(rngd_ir),
         "linalg_ir": filter_dense_constants(linalg_ir),
-    })
+    }
+    if save:
+        storage.save_run(record)
+    else:
+        result["_run_record"] = record
     return result
 
 
@@ -300,20 +311,56 @@ def enabled() -> bool:
     return os.environ.get("RNGD_CUSTOM_CODE", "1").strip() not in ("0", "false", "off")
 
 
+def sandbox_mode() -> str:
+    """사용자 코드 격리 방식: process(별도 프로세스, 기본) | docker(컨테이너 격리)"""
+    m = os.environ.get("RNGD_CUSTOM_SANDBOX", "process").strip().lower()
+    return m if m in ("process", "docker") else "invalid"
+
+
+def sandbox_image() -> str:
+    from rngd_pipeline import __version__
+    minor = ".".join(__version__.split(".")[:2])
+    return os.environ.get("RNGD_CUSTOM_SANDBOX_IMAGE", f"ghcr.io/soadri/ai-model-ir-pipeline:{minor}")
+
+
+def sandbox_command(name: str) -> list[str]:
+    """컨테이너 격리 실행 명령. 호스트 폴더·네트워크를 연결하지 않는다."""
+    return [
+        os.environ.get("RNGD_DOCKER_BIN", "docker"), "run", "--rm", "-i", "--name", name,
+        "--network", "none",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--pids-limit", os.environ.get("RNGD_CUSTOM_SANDBOX_PIDS", "256"),
+        "--memory", os.environ.get("RNGD_CUSTOM_SANDBOX_MEMORY", "8g"),
+        "--cpus", os.environ.get("RNGD_CUSTOM_SANDBOX_CPUS", "2"),
+        "-e", "RNGD_KERNEL_BACKEND=local", "-e", "RNGD_CUSTOM_CODE=1",
+        sandbox_image(), "python", "-m", "server.services.custom_worker",
+    ]
+
+
 def run_isolated(code: str, timeout: int | None = None) -> dict:
-    """사용자 코드를 별도 프로세스에서 실행한다. 호출하는 쪽이 실행 잠금을 잡고 있어야 한다."""
+    """사용자 코드를 격리해 실행한다(RNGD_CUSTOM_SANDBOX). 호출하는 쪽이 실행 잠금을 잡고 있어야 한다."""
     if not enabled():
         return {"error": "이 서버에서는 사용자 코드 실행이 꺼져 있습니다 (RNGD_CUSTOM_CODE=0)."}
+    mode = sandbox_mode()
+    if mode == "invalid":
+        return {"error": "RNGD_CUSTOM_SANDBOX 값이 올바르지 않습니다 (process 또는 docker). 사용자 코드를 실행하지 않았습니다."}
     timeout = timeout or int(os.environ.get("RNGD_CUSTOM_TIMEOUT", "900"))
     from rngd_pipeline import config
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "server.services.custom_worker"], cwd=str(config.PROJECT_ROOT),
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        start_new_session=True,
-    )
+    name = f"rngd-custom-{uuid.uuid4().hex[:12]}"
+    if mode == "docker":
+        cmd, cwd = sandbox_command(name), None
+    else:
+        cmd, cwd = [sys.executable, "-m", "server.services.custom_worker"], str(config.PROJECT_ROOT)
+    try:
+        proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+    except OSError as e:
+        return {"error": f"사용자 코드 격리 실행을 시작하지 못했습니다 ({mode}): {e}. 코드를 실행하지 않았습니다."}
     try:
         out, err = proc.communicate(code, timeout=timeout)
     except subprocess.TimeoutExpired:
+        if mode == "docker":
+            subprocess.run([cmd[0], "kill", name], capture_output=True, timeout=30)
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -322,8 +369,16 @@ def run_isolated(code: str, timeout: int | None = None) -> dict:
         return {"error": f"실행 시간 제한({timeout}초)을 넘어 중단했습니다."}
     for line in reversed((out or "").splitlines()):
         if line.startswith(_RESULT_MARK):
-            return json.loads(line[len(_RESULT_MARK):])
+            result = json.loads(line[len(_RESULT_MARK):])
+            if isinstance(result, dict) and isinstance(result.get("_run_record"), dict):
+                storage.save_run(result.pop("_run_record"))      # 격리 실행 결과의 이력은 호스트 저장소에 남김
+            if isinstance(result, dict):
+                result.setdefault("sandbox", {"mode": mode, **({"image": sandbox_image()} if mode == "docker" else {})})
+            return result
     tail = "\n".join((err or out or "").strip().splitlines()[-3:])
+    if mode == "docker":
+        return {"error": f"컨테이너 격리 실행이 결과 없이 끝났습니다 (종료 코드 {proc.returncode}, 이미지 {sandbox_image()}). "
+                         f"이미지가 있는지 확인하세요(docker pull). {tail}"}
     return {"error": f"사용자 코드 실행 프로세스가 결과 없이 끝났습니다 (종료 코드 {proc.returncode}). {tail}"}
 
 
@@ -335,7 +390,7 @@ def worker_main() -> int:
     started = time.time()
     try:
         model, x = prepare(code)
-        result = analyze(model, x, code, started)
+        result = analyze(model, x, code, started, save=False)   # 이력은 호스트(run_isolated)가 저장
     except InputError as e:
         result = {"error": str(e)}
     except Exception as e:  # noqa: BLE001 — 사용자 코드 실행 오류

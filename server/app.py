@@ -50,8 +50,12 @@ def _startup():
 @app.get("/api/info", tags=["info"])
 def info():
     """버전, 커널 실행 환경, 사용 가능한 검증 규모, 사용자 모델 변환의 토큰 필요 여부"""
+    from server.services import custom_convert
     return {"version": __version__, "kernel": backend_info(), "scales": config.AVAILABLE_SCALES,
-            "convert_token_required": access.required()}
+            "convert_token_required": access.required(),
+            "custom_sandbox": {"mode": custom_convert.sandbox_mode(), "enabled": custom_convert.enabled(),
+                               **({"image": custom_convert.sandbox_image()}
+                                  if custom_convert.sandbox_mode() == "docker" else {})}}
 
 
 if (WEB_DIR / "index.html").is_file():
