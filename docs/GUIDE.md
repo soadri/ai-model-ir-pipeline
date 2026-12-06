@@ -32,12 +32,12 @@ docker --version
 아래 한 줄로 이미지를 받고 체험 서버를 실행합니다. 처음에는 이미지(약 380MB)를 내려받느라 1~3분 정도 걸립니다.
 
 ```bash
-docker run --rm -p 127.0.0.1:8100:8100 ghcr.io/soadri/ai-model-ir-pipeline:0.8
+docker run --rm -p 127.0.0.1:8100:8100 ghcr.io/soadri/ai-model-ir-pipeline:0.9
 ```
 
-전에 같은 태그의 이미지를 받은 적이 있으면, 먼저 `docker pull ghcr.io/soadri/ai-model-ir-pipeline:0.8`로 새로 받으세요.
+전에 같은 태그의 이미지를 받은 적이 있으면, 먼저 `docker pull ghcr.io/soadri/ai-model-ir-pipeline:0.9`로 새로 받으세요.
 
-> MINOR까지 적은 태그(예: `0.8`)는 같은 계열의 **최신 오류 수정 버전**을 가리킵니다. 지금 어떤 버전인지는 [소개 페이지](https://soadri.github.io/ai-model-ir-pipeline/)나 [Release](https://github.com/soadri/ai-model-ir-pipeline/releases)에서, 실행 중인 버전은 대시보드 오른쪽 위에서 확인할 수 있습니다.
+> MINOR까지 적은 태그(예: `0.9`)는 같은 계열의 **최신 오류 수정 버전**을 가리킵니다. 지금 어떤 버전인지는 [소개 페이지](https://soadri.github.io/ai-model-ir-pipeline/)나 [Release](https://github.com/soadri/ai-model-ir-pipeline/releases)에서, 실행 중인 버전은 대시보드 오른쪽 위에서 확인할 수 있습니다.
 
 `Uvicorn running on http://0.0.0.0:8100` 메시지가 나오면 브라우저에서 **http://localhost:8100** 에 접속합니다. 종료하려면 터미널에서 `Ctrl+C`를 누르세요.
 
@@ -54,8 +54,8 @@ docker run --rm -p 127.0.0.1:8100:8100 ghcr.io/soadri/ai-model-ir-pipeline:0.8
 
 | 검증 규모 | 정상 결과 | 소요 시간 |
 |:--|:--|:--|
-| 기본 규모 (dim 16) | 커버리지 100%, NPU dialect 연산 49개, Level 1-2 12/12, Level 3 4/4 | 약 15초 |
-| 중간 규모 GQA (dim 64) | 커버리지 100%, NPU dialect 연산 52개, Level 1-2 12/12, Level 3 4/4 | 약 30초 |
+| 기본 규모 (dim 16) | 커버리지 100%, NPU dialect 연산 49개, Level 1-2 13/13, Level 3 4/4 | 약 15초 |
+| 중간 규모 GQA (dim 64) | 커버리지 100%, NPU dialect 연산 52개, Level 1-2 13/13, Level 3 4/4 | 약 30초 |
 
 결과 화면의 **변환 단계**에서 PyTorch 모델이 표준 MLIR(linalg)을 거쳐 NPU 특화 IR로 낮아지는 과정을, **IR 보기**에서 변환된 연산 목록과 IR 전체를 확인할 수 있습니다.
 
@@ -83,12 +83,28 @@ docker run --rm -p 127.0.0.1:8100:8100 ghcr.io/soadri/ai-model-ir-pipeline:0.8
 | 항목 | 의미 |
 |:--|:--|
 | 변환 커버리지 | 계산 연산 중 NPU 특화 IR로 변환된 비율. 분모는 「변환된 연산 + CPU 대체 연산 + 미분류 연산 중 계산 본문이 있는 연산」이며, 데이터 형태 변환·인접 연산에 흡수된 연산·모듈 구조 요소는 계산 연산이 아니므로 뺍니다. 100% 미만이면 변환 규칙이 없어 CPU에서 처리되는 연산이 있다는 뜻입니다. |
-| 복합 패턴 | 여러 기본 연산으로 풀린 RMSNorm, Softmax, SiLU, FFN 같은 덩어리를 식별한 결과입니다(규칙 기반). |
+| 복합 패턴 | 여러 기본 연산으로 풀린 RMSNorm, Softmax, SiLU, FFN 같은 덩어리를 식별한 결과입니다(규칙 기반). 판별 가정은 아래 「복합 패턴 판별 가정」에 있습니다. |
 | 예시 기반 식별 | 예시로 만든 패턴 템플릿으로 같은 덩어리를 따로 찾아, 규칙 기반 결과와 몇 개가 일치하는지 보여 줍니다. 템플릿이 없는 패턴(Attention)은 「템플릿 없음」으로 표시됩니다. |
-| Level 1-2 | 변환된 IR의 구조(shape, dtype, 연결 관계 등)와 표준 IR 실행 결과가 PyTorch와 일치하는지 확인합니다. |
+| Level 1-2 | 변환된 IR의 구조(shape, dtype, 연결 관계 등)와 표준 IR 실행 결과가 PyTorch와 일치하는지 확인합니다. 마지막 항목 **NPU 특화 IR 수치 의미(Level 2.5)**는 변환된 NPU 특화 IR을 명세(IR_SPEC.md)대로 numpy로 실행해 표준 IR 실행 결과와 비교합니다(상대 오차 0.01% 이하). 변환 규칙이 연산을 잘못 대응시키거나 속성·상수를 빠뜨리면 이 항목이 실패합니다. 해석할 수 없는 연산이 있어도 실패입니다. |
 | Level 3 | 생성된 커널을 NPU 시뮬레이터(Functional)에서 실행한 결과를 PyTorch 기준값과 비교합니다. 판정 기준은 아래 표와 같습니다. |
 
 Level 3는 연산 결과의 정합성을 확인하는 단계이며, 실제 NPU에서의 실행 성능을 나타내지 않습니다.
+
+### 복합 패턴 판별 가정
+
+규칙 기반 식별은 데이터 흐름 간선(형태 변환·슬라이스·이어 붙이기를 지나는 간선 포함)을 따라 다음 가정으로 판별합니다. 가정에 맞지 않는 구조는 식별되지 않거나 다르게 식별될 수 있습니다.
+
+| 패턴 | 판별 기준과 가정 |
+|:--|:--|
+| Attention | Softmax의 입력을 거슬러 가장 가까운 행렬 곱(점수)의 두 입력이 각각 행렬 곱(Q·K 프로젝션)에서 오고, Softmax 출력이 다음 행렬 곱(가중합)에 들어가며 그 다른 입력이 행렬 곱(V 프로젝션)에서 와야 합니다. 범위는 가장 앞의 프로젝션부터 가중합 뒤의 출력 프로젝션까지입니다. 프로젝션이 없는 구조(MoE 라우터의 Softmax 등)는 Attention이 아닙니다. |
+| Residual | 한쪽 입력이 모델 입력(함수 인자)인 덧셈, 또는 두 입력의 연산 순번 차이가 5 이상인 덧셈을 잔차 연결로 봅니다. 순번 차이가 작은 잔차 연결이나, 순번 차이가 큰 일반 덧셈은 잘못 판별될 수 있습니다. |
+| FFN (단순형) | 행렬 곱 → 활성화 → 행렬 곱 사이에 다른 계산이 없어야 합니다. **bias가 있는 Linear**는 bias 덧셈이 사이에 끼어 FFN으로 식별되지 않습니다(활성화 함수만 식별). |
+| RMSNorm, Softmax | 구성 연산이 정해진 순서로 이어져야 합니다(RMSNorm: 제곱 → 합 → 나누기 → 더하기 → 역제곱근 → 곱 → 곱). |
+
+### 지원 범위의 한계
+
+- **동적 shape는 지원하지 않습니다.** 변환은 예시 입력(`x`)의 shape로 고정되며, 길이가 다른 입력에는 다시 변환해야 합니다.
+- PyTorch·torch-mlir는 2024. 1. 개발판에 고정되어 있습니다(최신 torch-mlir의 FX importer 경로는 아직 쓰지 않음).
 
 ### Level 3 판정 기준
 
@@ -115,7 +131,7 @@ Level 3는 연산 결과의 정합성을 확인하는 단계이며, 실제 NPU�
 웹 화면 없이 바로 결과만 볼 수도 있습니다.
 
 ```bash
-docker run --rm ghcr.io/soadri/ai-model-ir-pipeline:0.8 python -m server.cli verify --scale sim_mid
+docker run --rm ghcr.io/soadri/ai-model-ir-pipeline:0.9 python -m server.cli verify --scale sim_mid
 ```
 
 직접 작성한 모델 파일을 분석하려면 파일을 컨테이너에 연결합니다.
@@ -123,13 +139,13 @@ docker run --rm ghcr.io/soadri/ai-model-ir-pipeline:0.8 python -m server.cli ver
 ```bash
 # macOS, Linux
 docker run --rm -v "$PWD/my_model.py:/tmp/model.py:ro" \
-  ghcr.io/soadri/ai-model-ir-pipeline:0.8 python -m server.cli convert /tmp/model.py
+  ghcr.io/soadri/ai-model-ir-pipeline:0.9 python -m server.cli convert /tmp/model.py
 ```
 
 ```powershell
 # Windows PowerShell (줄바꿈 기호가 백틱 `)
 docker run --rm -v "${PWD}\my_model.py:/tmp/model.py:ro" `
-  ghcr.io/soadri/ai-model-ir-pipeline:0.8 python -m server.cli convert /tmp/model.py
+  ghcr.io/soadri/ai-model-ir-pipeline:0.9 python -m server.cli convert /tmp/model.py
 ```
 
 <br>
@@ -143,6 +159,10 @@ docker run --rm -v "${PWD}\my_model.py:/tmp/model.py:ro" `
 | Windows에서 Docker가 시작되지 않음 | Docker Desktop 설정에서 **Use the WSL 2 based engine**이 켜져 있는지, Windows 기능에서 WSL이 설치되어 있는지 확인하세요. |
 | 검증이 매우 느림 | ARM 기반 PC(Apple Silicon, Snapdragon)에서는 에뮬레이션으로 실행되어 느릴 수 있습니다. |
 | "다른 작업이 실행 중" 안내 | 검증은 한 번에 하나씩 실행됩니다. 앞의 실행이 끝난 뒤 다시 시도하세요. |
+
+### 서버로 운영할 때: 사용자 코드 격리
+
+사용자 모델 분석은 입력한 코드를 그대로 실행합니다. 여러 사람이 쓰는 서버에서는 환경 변수 `RNGD_CUSTOM_SANDBOX=docker`로 사용자 코드를 컨테이너에 격리하세요. 요청마다 체험 이미지(`ghcr.io/soadri/ai-model-ir-pipeline:<MINOR>`, `RNGD_CUSTOM_SANDBOX_IMAGE`로 바꿀 수 있음)의 새 컨테이너를 네트워크·호스트 폴더 연결 없이, 권한을 모두 뺀 상태로 띄워 분석하고 끝나면 지웁니다. 컨테이너를 시작할 수 없으면 코드를 실행하지 않고 오류를 돌려줍니다. 기본값(`process`)은 별도 프로세스에서 시간 제한만 두고 실행하므로 서버 파일 읽기를 막지 못합니다. 외부에 공개하는 서버는 접근 토큰도 함께 설정하세요.
 
 <br>
 
