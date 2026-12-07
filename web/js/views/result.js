@@ -176,12 +176,17 @@ function level12Card(v) {
     const r = v.l12custom;
     return h("div", { class: "card" },
       h("header", {}, h("h3", {}, "Level 1-2", h("small", {}, "표준 IR 수치 비교")), badge(r.passed)),
-      h("p", { class: "hint", style: "margin-bottom:12px" }, "PyTorch 출력과 linalg IR을 RefBackend로 실행한 결과를 비교합니다."),
+      h("p", { class: "hint", style: "margin-bottom:12px" }, "PyTorch 출력과 linalg IR을 RefBackend로 실행한 결과를 비교하고, 변환된 NPU 특화 IR을 명세대로 실행해 같은 결과인지 확인합니다(Level 2.5)."),
       r.error ? h("div", { class: "error" }, r.error) : h("dl", { class: "kv" },
         h("dt", {}, "상대 오차"), h("dd", {}, fmt.pct(r.rel_err_pct)),
         h("dt", {}, "최대 절대 오차"), h("dd", {}, fmt.num(r.max_diff)),
         h("dt", {}, "평균 절대 오차"), h("dd", {}, fmt.num(r.mean_diff)),
-        h("dt", {}, "출력 shape"), h("dd", {}, `[${(r.output_shape || []).join(", ")}]`)));
+        h("dt", {}, "출력 shape"), h("dd", {}, `[${(r.output_shape || []).join(", ")}]`)),
+      // Level 2.5: NPU 특화 IR을 명세대로 실행한 결과와 linalg 실행 결과 비교 (v0.9.1부터 사용자 모델에도 적용)
+      r.level25 ? h("ul", { class: "checks", style: "margin-top:12px" },
+        h("li", { title: r.level25.expected ? `기준: ${r.level25.expected}` : null },
+          icon(r.level25.passed ? "check" : "cross", r.level25.passed ? "ok" : "ng"),
+          h("span", {}, "NPU 특화 IR 수치 의미 (Level 2.5)"), h("span", { class: "val" }, tidy(r.level25.actual)))) : null);
   }
   return h("div", { class: "card" },
     h("header", {}, h("h3", {}, "Level 1-2", h("small", {}, "IR 변환 정합성")), badge(v.l12.ok, `${v.l12.pass} / ${v.l12.total} 통과`)),
