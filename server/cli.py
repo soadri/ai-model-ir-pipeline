@@ -107,6 +107,8 @@ def cmd_convert(args) -> int:
     for line in _templates_lines(result.get("pattern_templates")):
         print(line)
     print(f"Level 1-2 수치 비교  {_mark(l12.get('passed'))} (상대 오차 {l12.get('rel_err_pct')}%)")
+    l25 = l12.get("level25") or {}
+    print(f"  Level 2.5 NPU 특화 IR 수치 의미  {_mark(l25.get('passed'))} ({l25.get('actual', '실행 안 됨')})")
     print(f"Level 3 NPU 시뮬레이터 {summary.get('status', '-')}: 레이어 {summary.get('total', summary.get('tested', 0))}개 중 "
           f"{summary.get('tested', 0)}개 시험, {summary.get('passed', 0)}개 통과, 검증 안 됨 {summary.get('skipped', 0)}개")
     for r in (l3.get("results") or []) if isinstance(l3, dict) else []:

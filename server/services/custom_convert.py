@@ -116,7 +116,8 @@ def _level12(model, x) -> dict:
         # 기본 모델 Level 1-2와 같은 상대 기준 (2차 자체 점검 F-08: 이전에는 출력 크기와 무관한 절대값 0.01)
         return {"passed": bool(np.isfinite(rel_err)) and rel_err < 1e-2, "criterion": "상대 오차 < 0.01%",
                 "max_diff": round(max_diff, 10), "mean_diff": round(mean_diff, 10),
-                "rel_err_pct": round(rel_err, 6), "output_shape": list(pt_out.shape)}
+                "rel_err_pct": round(rel_err, 6), "output_shape": list(pt_out.shape),
+                "_linalg_out": ref_out}
     except Exception as e:  # noqa: BLE001
         return {"passed": False, "error": str(e)}
 
@@ -211,6 +212,11 @@ def analyze(model, x, code: str, started: float, save: bool = True) -> dict:
     rewrite_to_rngd(module)
 
     level12 = _level12(model, x)
+    # Level 2.5: 변환된 NPU 특화 IR을 명세대로 해석 실행해 linalg 실행 결과와 비교 (v0.9.1 — v0.9.0은 기본 모델에만 적용)
+    from rngd_pipeline.verify_transform import _level25_check
+    l25 = _level25_check(module, x, level12.pop("_linalg_out", None), model(x))
+    level12["level25"] = {"name": l25.name, "passed": l25.passed, "expected": l25.expected, "actual": l25.actual}
+    level12["passed"] = bool(level12.get("passed")) and l25.passed
     report = mark_remaining(module)
 
     fusion_dict: dict[str, int] = {}

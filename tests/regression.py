@@ -11,6 +11,7 @@
 5. torch.relu로 쓴 활성화 함수는 「검증 안 됨」으로 드러남 (F-19·F-24)
 6. 돌연변이 M-01(덧셈→뺄셈 대응)·M-03(transpose_rhs 누락)·M-13(상수 값 변경)은 Level 2.5가 실패해야 함 (F-15·F-32)
 7. 데이터 흐름 간선: 형태 변환을 지나는 간선 누락 0개 (F-04), Attention은 의존 관계로 판별해 MoE 오탐 0 (F-21)
+8. 사용자 모델 경로(대시보드·CLI convert)도 Level 2.5를 실행하고, M-01을 적용하면 실패해야 함 (v0.9.1)
 """
 from __future__ import annotations
 
@@ -276,6 +277,47 @@ def main(argv: list[str]) -> int:
             return s.sum(-1, keepdim=True) * self.v(x)
     check("ATTENTION" not in names(graph(SoftmaxNoV(), torch.randn(1, 8, 64))[1]),
           "점수·Softmax는 있으나 가중합(행렬 곱)이 없는 구조 → Attention 아님")
+
+    print("8. 사용자 모델 경로에도 Level 2.5 적용 (v0.9.1)")
+    import time as _time
+    from server.services import custom_convert as _cc
+    import rngd_pipeline.custom_npu_verify as _cnv      # analyze가 Level 3를 부르는 곳 (여기서는 Level 3를 보지 않음)
+    for key in ("GELU FFN", "MoE"):
+        title = next(k for k in examples if key in k)
+        _ns: dict = {}
+        exec(examples[title], _ns)  # noqa: S102 — 저장소에 들어 있는 대시보드 예시 코드
+        _orig = _cnv.verify_custom_model_full
+        _cnv.verify_custom_model_full = lambda *a, **k: {"results": [], "summary": {}}
+        try:
+            res = _cc.analyze(_ns["model"].eval(), _ns["x"], examples[title], _time.time(), save=False)
+        finally:
+            _cnv.verify_custom_model_full = _orig
+        l25 = (res.get("level12") or {}).get("level25") or {}
+        check(l25.get("passed") is True and res["level12"]["passed"], f"{key} 예시: 사용자 모델 Level 2.5 통과",
+              l25.get("actual", "항목 없음")[:80])
+
+    e2e.ARITH_BINARY_OPS["arith.addf"] = "sub"
+    try:
+        _ns = {}
+        exec(examples[next(k for k in examples if "GELU FFN" in k)], _ns)  # noqa: S102
+        _orig = _cnv.verify_custom_model_full
+        _cnv.verify_custom_model_full = lambda *a, **k: {"results": [], "summary": {}}
+        try:
+            class _Res(nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.f = _ns["model"]
+
+                def forward(self, x):
+                    return x + self.f(x)
+            res = _cc.analyze(_Res().eval(), _ns["x"], "", _time.time(), save=False)
+        finally:
+            _cnv.verify_custom_model_full = _orig
+    finally:
+        e2e.ARITH_BINARY_OPS["arith.addf"] = "add"
+    l25 = (res.get("level12") or {}).get("level25") or {}
+    check(l25.get("passed") is False and not res["level12"]["passed"],
+          "M-01을 사용자 모델(잔차 덧셈 포함)에 적용 → Level 2.5 실패, Level 1-2 실패", l25.get("actual", "항목 없음")[:80])
 
     print("4·5. 사용자 모델 Level 3 집계 (부분 검증)")
     from rngd_pipeline.custom_npu_verify import verify_custom_model_full
