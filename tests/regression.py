@@ -12,6 +12,8 @@
 6. 돌연변이 M-01(덧셈→뺄셈 대응)·M-03(transpose_rhs 누락)·M-13(상수 값 변경)은 Level 2.5가 실패해야 함 (F-15·F-32)
 7. 데이터 흐름 간선: 형태 변환을 지나는 간선 누락 0개 (F-04), Attention은 의존 관계로 판별해 MoE 오탐 0 (F-21)
 8. 사용자 모델 경로(대시보드·CLI convert)도 Level 2.5를 실행하고, M-01을 적용하면 실패해야 함 (v0.9.1)
+6(계속). Level 2.5는 입력 4종(예시·×10·×0.01·절댓값)을 비교하고, 예시 입력에서는 드러나지 않는 M-14(RMSNorm eps 변경)를 잡음 (v0.9.2)
+9. bias가 있는 Linear로 만든 FFN(GPT-2·BERT 식)을 규칙 기반·예시 기반 모두 FFN으로 식별 (v0.9.2, F-33)
 """
 from __future__ import annotations
 
@@ -138,7 +140,7 @@ def main(argv: list[str]) -> int:
     failed = [c["name"] for c in mut["checks"] if not c["passed"]]
     check(not mut["all_passed"], f"rsqrt 규칙 삭제: Level 1-2 {mut['pass_count']}/{len(mut['checks'])}, 실패 {failed}")
 
-    print("6. NPU 특화 IR 의미 돌연변이 → Level 2.5 실패 (F-15·F-32)")
+    print("6. NPU 특화 IR 의미 돌연변이 → Level 2.5 실패 (F-15·F-32, 입력 4종 v0.9.2)")
     import rngd_pipeline.verify_transform as vt
     L25 = "NPU 특화 IR 수치 의미 (Level 2.5)"
 
@@ -198,6 +200,40 @@ def main(argv: list[str]) -> int:
                     return
     c = level25(run_with_rewrite(change_const))
     check(c is not None and not c["passed"], "M-13 상수 값 변경(RMSNorm 평균 ÷16→÷17): Level 2.5 실패" + (f" — {c['actual'][:90]}" if c else ""),
+          c["actual"] if c else "항목 없음")
+
+    # v0.9.2: 입력 4종 비교 — 예시 입력 한 가지로는 드러나지 않는 상수 오류를 크기가 다른 입력으로 잡는다
+    c = level25(base)
+    check(c is not None and "입력 4종" in c["actual"] and all(k in c["actual"] for k in ("×10", "×0.01", "절댓값")),
+          "Level 2.5가 입력 4종(예시 입력·×10·×0.01·절댓값)을 비교", c["actual"] if c else "항목 없음")
+
+    def change_eps(module):                # M-14: RMSNorm eps 1e-5 → 1e-6
+        from torch_mlir.ir import DenseElementsAttr, FloatAttr, RankedTensorType
+        for o in walk(module):
+            if o.name == "rngd.elementwise" and str(o.attributes["op"]) == '"add"':
+                src = o.operands[1].owner
+                if hasattr(src, "operation") and src.operation.name == "arith.constant":
+                    v = str(src.operation.attributes["value"])
+                    try:
+                        val = float(v.split("<")[1].split(">")[0])
+                    except (IndexError, ValueError):
+                        continue
+                    if abs(val - 1e-5) < 1e-7:
+                        ty = o.operands[1].type
+                        with o.location:
+                            src.operation.attributes["value"] = DenseElementsAttr.get_splat(
+                                ty, FloatAttr.get(RankedTensorType(ty).element_type, 1e-6))
+    c = level25(run_with_rewrite(change_eps))
+    check(c is not None and not c["passed"] and "×0.01" in c["actual"],
+          "M-14 RMSNorm eps 변경(1e-5→1e-6): 입력 ×0.01에서 Level 2.5 실패" + (f" — {c['actual'][:90]}" if c else ""),
+          c["actual"] if c else "항목 없음")
+    _variants = vt.LEVEL25_VARIANTS
+    vt.LEVEL25_VARIANTS = _variants[:1]
+    try:
+        c = level25(run_with_rewrite(change_eps))
+    finally:
+        vt.LEVEL25_VARIANTS = _variants
+    check(c is not None and c["passed"], "M-14를 예시 입력만으로 비교하면 통과 (v0.9.1까지의 한계 재현)",
           c["actual"] if c else "항목 없음")
 
     print("7. 데이터 흐름 간선 (F-04)과 Attention 의존 관계 (F-21)")
@@ -293,7 +329,8 @@ def main(argv: list[str]) -> int:
         finally:
             _cnv.verify_custom_model_full = _orig
         l25 = (res.get("level12") or {}).get("level25") or {}
-        check(l25.get("passed") is True and res["level12"]["passed"], f"{key} 예시: 사용자 모델 Level 2.5 통과",
+        check(l25.get("passed") is True and res["level12"]["passed"] and "입력 4종" in l25.get("actual", ""),
+              f"{key} 예시: 사용자 모델 Level 2.5 통과 (입력 4종)",
               l25.get("actual", "항목 없음")[:80])
 
     e2e.ARITH_BINARY_OPS["arith.addf"] = "sub"
@@ -318,6 +355,42 @@ def main(argv: list[str]) -> int:
     l25 = (res.get("level12") or {}).get("level25") or {}
     check(l25.get("passed") is False and not res["level12"]["passed"],
           "M-01을 사용자 모델(잔차 덧셈 포함)에 적용 → Level 2.5 실패, Level 1-2 실패", l25.get("actual", "항목 없음")[:80])
+
+    print("9. bias 포함 FFN 식별 — 규칙 기반·예시 기반 (v0.9.2, F-33)")
+    from rngd_pipeline.pattern_templates import identify as _identify
+
+    class BiasFFN(nn.Module):
+        def __init__(self, act, d=40, h=160, residual=False):
+            super().__init__()
+            self.fc1, self.fc2, self.act, self.residual = nn.Linear(d, h), nn.Linear(h, d), act, residual
+
+        def forward(self, x):
+            y = self.fc2(self.act(self.fc1(x)))
+            return x + y if self.residual else y
+
+    for label, mdl in (("GELU·bias (BERT식)", BiasFFN(nn.GELU())), ("ReLU·bias", BiasFFN(nn.ReLU())),
+                       ("GELU·bias + Residual", BiasFFN(nn.GELU(), residual=True))):
+        _, nodes = graph(mdl, torch.randn(1, 8, 40))
+        rule = [g for g in detect_fusion_patterns(nodes) if g.name == "FFN"]
+        tmpl = [m for m in _identify(nodes) if m["kind"] == "FFN"]
+        check(len(rule) == 1 and len(rule[0].node_indices) == 5 and len(tmpl) == 1
+              and set(tmpl[0]["nodes"]) == set(rule[0].node_indices),
+              f"{label}: FFN 식별 — 규칙 기반·예시 기반 모두 gemm→bias→활성화→gemm→bias 5개",
+              f"규칙 {[g.node_indices for g in rule]}, 예시 {[m['nodes'] for m in tmpl]}")
+
+    class AddInside(nn.Module):        # gemm 뒤 덧셈이 상수(bias)가 아니라 입력 → FFN으로 보지 않음
+        def __init__(self, d=40):
+            super().__init__()
+            self.a, self.b = nn.Linear(d, d, bias=False), nn.Linear(d, d, bias=False)
+
+        def forward(self, x):
+            return self.b(torch.relu(self.a(x) + x))
+    check("FFN" not in names(graph(AddInside(), torch.randn(1, 8, 40))[1]),
+          "gemm → (입력 더하기) → ReLU → gemm: bias가 아니므로 FFN 아님")
+    llama_ffn = [g for g in detect_fusion_patterns(llama_nodes) if g.name == "FFN"]
+    check(len(llama_ffn) == 1 and len(llama_ffn[0].node_indices) == 6,
+          "Llama 중간 규모: SwiGLU FFN 6개 노드 그대로 (뒤따르는 Residual 덧셈을 bias로 오인하지 않음)",
+          str([g.node_indices for g in llama_ffn]))
 
     print("4·5. 사용자 모델 Level 3 집계 (부분 검증)")
     from rngd_pipeline.custom_npu_verify import verify_custom_model_full
