@@ -2494,6 +2494,16 @@ def detect_fusion_patterns(nodes: list) -> list:
             groups.append(g)
             act_groups.append((g, ACTIVATIONS[_attr(n.idx)]))
 
+    def _bias_add(n, src):
+        """src 출력에 상수(bias)를 더하는 elementwise add인지 (nn.Linear(bias=True)가 gemm 뒤에 남기는 연산, v0.9.2 F-33)"""
+        if n is None or n.op_attr != "add" or len(n.inputs) != 2 or not _follows(n, src.idx):
+            return False
+        return sorted(n.input_sources) == ["const", "rngd"]
+
+    def _trailing_bias(gemm):
+        nxt = idx_to_node.get(gemm.idx + 1)
+        return [nxt.idx] if _bias_add(nxt, gemm) else []
+
     for g, (_, label, _, gated_label, gated_hint, plain_hint) in act_groups:
         act = idx_to_node[g.node_indices[0]]
         before = [n for n in nodes if n.idx < act.idx]
@@ -2508,7 +2518,7 @@ def detect_fusion_patterns(nodes: list) -> list:
             down_gemm = next((n for n in nodes if n.idx > gate_mul.idx and n.op_type in gemm_types), None)
             if up_gemm is None or down_gemm is None:
                 continue
-            idxs = [n.idx for n in nodes if first_gemm.idx <= n.idx <= down_gemm.idx]
+            idxs = [n.idx for n in nodes if first_gemm.idx <= n.idx <= down_gemm.idx] + _trailing_bias(down_gemm)
             groups.append(FusionGroup(
                 name="FFN",
                 node_indices=idxs,
@@ -2517,14 +2527,23 @@ def detect_fusion_patterns(nodes: list) -> list:
             ))
             continue
         # 그렇지 않으면 활성화 바로 뒤의 gemm (사이에 계산 연산이 없어야 함)
+        # 단, nn.Linear(bias=True)의 bias 덧셈은 FFN의 일부로 본다 (GPT-2·BERT 식, v0.9.2 F-33):
+        #   gemm(up) → add(bias) → act → gemm(down) → add(bias)
         down_gemm = after[0] if after and after[0].op_type in gemm_types else None
         between_up = [n for n in nodes if first_gemm.idx < n.idx < act.idx]
-        if down_gemm is None or between_up:
+        up_bias = [n.idx for n in between_up]
+        if between_up and not (len(between_up) == 1 and _bias_add(between_up[0], first_gemm)
+                               and _follows(act, between_up[0].idx)):
             continue
+        if down_gemm is None:
+            continue
+        down_bias = _trailing_bias(down_gemm)
+        idxs = [first_gemm.idx, *up_bias, act.idx, down_gemm.idx, *down_bias]
         groups.append(FusionGroup(
             name="FFN",
-            node_indices=[first_gemm.idx, act.idx, down_gemm.idx],
-            description=f"FFN ({label}): up→{label}→down — 3 ops",
+            node_indices=idxs,
+            description=(f"FFN ({label}): up→{label}→down — 3 ops" if len(idxs) == 3 else
+                         f"FFN ({label}, bias 포함): up→bias→{label}→down→bias — {len(idxs)} ops"),
             kernel_hint=plain_hint,
         ))
 

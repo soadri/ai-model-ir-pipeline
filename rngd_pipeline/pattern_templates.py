@@ -39,6 +39,11 @@ EXAMPLES = [
      ["gemm", "elementwise(gelu)", "gemm", "elementwise(mul)", "gemm"], []),
     ("FFN_REGLU", "FFN", "ReGLU", "reglu_ffn", [0, 1, 2, 3, 4],
      ["gemm", "elementwise(relu)", "gemm", "elementwise(mul)", "gemm"], []),
+    # v0.9.2 (F-33): bias를 쓰는 단순 FFN — nn.Linear(bias=True)가 gemm 뒤에 상수 덧셈을 남긴다
+    ("FFN_GELU_BIAS", "FFN", "GELU·bias", "gelu_ffn_bias", [0, 1, 2, 3, 4],
+     ["gemm", "elementwise(add)", "elementwise(gelu)", "gemm", "elementwise(add)"], []),
+    ("FFN_RELU_BIAS", "FFN", "ReLU·bias", "relu_ffn_bias", [0, 1, 2, 3, 4],
+     ["gemm", "elementwise(add)", "elementwise(relu)", "gemm", "elementwise(add)"], []),
 ]
 
 MODEL_NOTES = {
@@ -46,6 +51,8 @@ MODEL_NOTES = {
     "gelu_ffn": "Linear(64→128) → nn.GELU → Linear(128→64) (GPT-2·BERT 식)",
     "geglu_ffn": "gate·up Linear(64→128), GELU(gate)·up → Linear(128→64) (Gemma 식)",
     "reglu_ffn": "gate·up Linear(64→128), ReLU(gate)·up → Linear(128→64) (PaLM 식)",
+    "gelu_ffn_bias": "Linear(64→128, bias) → nn.GELU → Linear(128→64, bias) (GPT-2·BERT 식)",
+    "relu_ffn_bias": "Linear(64→128, bias) → nn.ReLU → Linear(128→64, bias) (원 Transformer 식)",
 }
 
 # 모양(add 하나)만으로는 구분되지 않아 맥락 조건(Skip Connection)으로만 찾는 패턴
@@ -70,12 +77,12 @@ def example_nodes(model_key: str):
     from .e2e_pipeline import extract_dataflow, rewrite_to_rngd
 
     class _FFN(nn.Module):
-        def __init__(self, act, gated, d=64, h=128):
+        def __init__(self, act, gated, d=64, h=128, bias=False):
             super().__init__()
             self.act, self.gated = act, gated
-            self.gate = nn.Linear(d, h, bias=False)
-            self.up = nn.Linear(d, h, bias=False)
-            self.down = nn.Linear(h, d, bias=False)
+            self.gate = nn.Linear(d, h, bias=bias)
+            self.up = nn.Linear(d, h, bias=bias)
+            self.down = nn.Linear(h, d, bias=bias)
 
         def forward(self, x):
             if self.gated:
@@ -91,9 +98,11 @@ def example_nodes(model_key: str):
                                   c["seq_len"], c["rms_eps"], always_repeat_kv=True)
         x = torch.randn(1, c["seq_len"], c["dim"])
     else:
-        act, gated = {"gelu_ffn": (F.gelu, False), "geglu_ffn": (F.gelu, True), "reglu_ffn": (F.relu, True)}[model_key]
+        act, gated, bias = {"gelu_ffn": (F.gelu, False, False), "geglu_ffn": (F.gelu, True, False),
+                            "reglu_ffn": (F.relu, True, False), "gelu_ffn_bias": (F.gelu, False, True),
+                            "relu_ffn_bias": (F.relu, False, True)}[model_key]
         torch.manual_seed(0)
-        model, x = _FFN(act, gated), torch.randn(1, 8, 64)
+        model, x = _FFN(act, gated, bias=bias), torch.randn(1, 8, 64)
     module = Module.parse(str(torch_mlir.compile(model.eval(), (x,), output_type="linalg-on-tensors",
                                                  use_make_fx=True)), Context())
     rewrite_to_rngd(module)

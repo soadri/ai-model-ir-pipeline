@@ -889,5 +889,247 @@
     }
    }
   ]
+ },
+ "FFN_GELU_BIAS": {
+  "name": "FFN_GELU_BIAS",
+  "kind": "FFN",
+  "variant": "GELU·bias",
+  "source": {
+   "model": "gelu_ffn_bias",
+   "labels": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "ops": [
+    "gemm",
+    "elementwise(add)",
+    "elementwise(gelu)",
+    "gemm",
+    "elementwise(add)"
+   ]
+  },
+  "match_mode": "",
+  "description": "Linear(64→128, bias) → nn.GELU → Linear(128→64, bias) (GPT-2·BERT 식)",
+  "is_chain": true,
+  "sub_patterns": [],
+  "nodes": [
+   {
+    "id": 0,
+    "op_type": "rngd.gemm",
+    "op_attr": "",
+    "successors": [
+     1
+    ],
+    "predecessors": [],
+    "context": {
+     "external_sources": [
+      "other",
+      "const"
+     ],
+     "input_sources": [
+      "other",
+      "const"
+     ]
+    }
+   },
+   {
+    "id": 1,
+    "op_type": "rngd.elementwise",
+    "op_attr": "add",
+    "successors": [
+     2
+    ],
+    "predecessors": [
+     0
+    ],
+    "context": {
+     "external_sources": [
+      "const"
+     ],
+     "input_sources": [
+      "const",
+      "rngd"
+     ]
+    }
+   },
+   {
+    "id": 2,
+    "op_type": "rngd.elementwise",
+    "op_attr": "gelu",
+    "successors": [
+     3
+    ],
+    "predecessors": [
+     1
+    ],
+    "context": {
+     "input_sources": [
+      "rngd"
+     ]
+    }
+   },
+   {
+    "id": 3,
+    "op_type": "rngd.gemm",
+    "op_attr": "",
+    "successors": [
+     4
+    ],
+    "predecessors": [
+     2
+    ],
+    "context": {
+     "external_sources": [
+      "const"
+     ],
+     "input_sources": [
+      "rngd",
+      "const"
+     ]
+    }
+   },
+   {
+    "id": 4,
+    "op_type": "rngd.elementwise",
+    "op_attr": "add",
+    "successors": [],
+    "predecessors": [
+     3
+    ],
+    "context": {
+     "external_sources": [
+      "const"
+     ],
+     "input_sources": [
+      "const",
+      "rngd"
+     ]
+    }
+   }
+  ]
+ },
+ "FFN_RELU_BIAS": {
+  "name": "FFN_RELU_BIAS",
+  "kind": "FFN",
+  "variant": "ReLU·bias",
+  "source": {
+   "model": "relu_ffn_bias",
+   "labels": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "ops": [
+    "gemm",
+    "elementwise(add)",
+    "elementwise(relu)",
+    "gemm",
+    "elementwise(add)"
+   ]
+  },
+  "match_mode": "",
+  "description": "Linear(64→128, bias) → nn.ReLU → Linear(128→64, bias) (원 Transformer 식)",
+  "is_chain": true,
+  "sub_patterns": [],
+  "nodes": [
+   {
+    "id": 0,
+    "op_type": "rngd.gemm",
+    "op_attr": "",
+    "successors": [
+     1
+    ],
+    "predecessors": [],
+    "context": {
+     "external_sources": [
+      "other",
+      "const"
+     ],
+     "input_sources": [
+      "other",
+      "const"
+     ]
+    }
+   },
+   {
+    "id": 1,
+    "op_type": "rngd.elementwise",
+    "op_attr": "add",
+    "successors": [
+     2
+    ],
+    "predecessors": [
+     0
+    ],
+    "context": {
+     "external_sources": [
+      "const"
+     ],
+     "input_sources": [
+      "const",
+      "rngd"
+     ]
+    }
+   },
+   {
+    "id": 2,
+    "op_type": "rngd.elementwise",
+    "op_attr": "relu",
+    "successors": [
+     3
+    ],
+    "predecessors": [
+     1
+    ],
+    "context": {
+     "input_sources": [
+      "rngd"
+     ]
+    }
+   },
+   {
+    "id": 3,
+    "op_type": "rngd.gemm",
+    "op_attr": "",
+    "successors": [
+     4
+    ],
+    "predecessors": [
+     2
+    ],
+    "context": {
+     "external_sources": [
+      "const"
+     ],
+     "input_sources": [
+      "rngd",
+      "const"
+     ]
+    }
+   },
+   {
+    "id": 4,
+    "op_type": "rngd.elementwise",
+    "op_attr": "add",
+    "successors": [],
+    "predecessors": [
+     3
+    ],
+    "context": {
+     "external_sources": [
+      "const"
+     ],
+     "input_sources": [
+      "const",
+      "rngd"
+     ]
+    }
+   }
+  ]
  }
 }
