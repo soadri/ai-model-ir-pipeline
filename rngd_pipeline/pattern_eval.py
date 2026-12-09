@@ -72,6 +72,17 @@ torch.manual_seed(11)
 model = nn.Sequential(nn.Linear(40, 120), nn.ReLU(), nn.Linear(120, 40))
 x = torch.randn(1, 8, 40)
 """),
+    ("BERT식 FFN · GELU + bias + Residual (v0.9.2)", """
+import torch, torch.nn as nn, torch.nn.functional as F
+torch.manual_seed(17)
+class Block(nn.Module):
+    def __init__(s, d=48, h=192):
+        super().__init__(); s.fc1 = nn.Linear(d, h); s.fc2 = nn.Linear(h, d)
+    def forward(s, x):
+        return x + s.fc2(F.gelu(s.fc1(x)))
+model = Block()
+x = torch.randn(1, 12, 48)
+"""),
     ("GELU FFN · hidden 4배, 입력 seq 16", """
 import torch, torch.nn as nn
 torch.manual_seed(13)
