@@ -206,7 +206,7 @@ NPU 특화 IR 변환과 복합 패턴 식별이 끝난 뒤, 식별 결과와 실
 %76 = "rngd.reduce"(%71) {op = "max", rngd.fusion = "[softmax_0, attention_0]", rngd.kernel_hint = "[fused_softmax, fused_attention]"} : (tensor<1x8x8x8xf32>) -> tensor<1x8x8x1xf32>
 ```
 
-**실행 위치 대조 (v0.10.0).** 표시만으로는 검증 커널이 그 연산을 실제로 어디서 실행했는지 알 수 없습니다. 그래서 검증 커널은 연산마다 실행 위치를 한 줄씩 기록하고(`RNGD_EXEC {"ops":[번호], "expect":"elementwise.pow2", "place":"npu", ...}`), 파이프라인이 이 기록을 IR 표시와 대조합니다. 연산 번호는 `rngd.*` 연산이 나타나는 순서이며, 기록의 `expect`(연산 종류와 `op`)가 IR과 달라도 실패합니다. 실행 위치는 `npu`(vISA 커널로 실행), `layout`(값을 바꾸지 않는 transpose·broadcast를 다음 커널에 적재할 때 처리), `cpu_fallback`(CPU 대체 표시 연산), `cpu`(표시 없이 CPU 실행, 항상 위반) 중 하나입니다. 실행 기록이 필수인 커널(실규모 Decoder Layer, 실규모 Attention 패턴)은 기록이 빠지거나 표시와 다르면 Level 3가 실패합니다.
+**실행 위치 대조 (v0.10.0).** 표시만으로는 검증 커널이 그 연산을 실제로 어디서 실행했는지 알 수 없습니다. 그래서 검증 커널은 연산마다 실행 위치를 한 줄씩 기록하고(`RNGD_EXEC {"ops":[번호], "expect":"elementwise.pow2", "place":"npu", ...}`), 파이프라인이 이 기록을 IR 표시와 대조합니다. 연산 번호는 `rngd.*` 연산이 나타나는 순서이며, 기록의 `expect`(연산 종류와 `op`)가 IR과 달라도 실패합니다. 실행 위치는 `npu`(vISA 커널로 실행), `layout`(값을 바꾸지 않는 transpose·broadcast를 다음 커널에 적재할 때 처리), `cpu_fallback`(CPU 대체 표시 연산), `cpu`(표시 없이 CPU 실행, 항상 위반) 중 하나입니다. 실행 기록이 필수인 커널(세 규모의 Decoder Layer와 Attention 패턴, 기본·중간 규모는 v0.11.0부터)은 기록이 빠지거나 표시와 다르면 Level 3가 실패합니다.
 
 마커는 현재 식별 결과를 표시만 하며, 실제로 특화 커널로 바꾸는 패스는 이후 단계에서 이 속성을 읽어 동작하게 합니다.
 

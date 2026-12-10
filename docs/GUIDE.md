@@ -32,10 +32,10 @@ docker --version
 아래 한 줄로 이미지를 받고 체험 서버를 실행합니다. 처음에는 이미지(약 380MB)를 내려받느라 1~3분 정도 걸립니다.
 
 ```bash
-docker run --rm -p 127.0.0.1:8100:8100 ghcr.io/soadri/ai-model-ir-pipeline:0.10
+docker run --rm -p 127.0.0.1:8100:8100 ghcr.io/soadri/ai-model-ir-pipeline:0.11
 ```
 
-전에 같은 태그의 이미지를 받은 적이 있으면, 먼저 `docker pull ghcr.io/soadri/ai-model-ir-pipeline:0.10`로 새로 받으세요.
+전에 같은 태그의 이미지를 받은 적이 있으면, 먼저 `docker pull ghcr.io/soadri/ai-model-ir-pipeline:0.11`로 새로 받으세요.
 
 > MINOR까지 적은 태그(예: `0.9`)는 같은 계열의 **최신 오류 수정 버전**을 가리킵니다. 지금 어떤 버전인지는 [소개 페이지](https://soadri.github.io/ai-model-ir-pipeline/)나 [Release](https://github.com/soadri/ai-model-ir-pipeline/releases)에서, 실행 중인 버전은 대시보드 오른쪽 위에서 확인할 수 있습니다.
 
@@ -54,8 +54,8 @@ docker run --rm -p 127.0.0.1:8100:8100 ghcr.io/soadri/ai-model-ir-pipeline:0.10
 
 | 검증 규모 | 정상 결과 | 소요 시간 |
 |:--|:--|:--|
-| 기본 규모 (dim 16) | 커버리지 100%, NPU dialect 연산 49개, Level 1-2 13/13, Level 3 4/4 | 약 15초 |
-| 중간 규모 GQA (dim 64) | 커버리지 100%, NPU dialect 연산 52개, Level 1-2 13/13, Level 3 4/4 | 약 30초 |
+| 기본 규모 (dim 16) | 커버리지 100%, NPU dialect 연산 49개, Level 1-2 13/13, Level 3 2/2 (Decoder Layer, Attention 패턴), 패턴 단위 NPU 검증 6/6 | 약 15초 |
+| 중간 규모 GQA (dim 64) | 커버리지 100%, NPU dialect 연산 52개, Level 1-2 13/13, Level 3 2/2 (Decoder Layer, Attention 패턴), 패턴 단위 NPU 검증 6/6 | 약 30초 |
 
 결과 화면의 **변환 단계**에서 PyTorch 모델이 표준 MLIR(linalg)을 거쳐 NPU 특화 IR로 낮아지는 과정을, **IR 보기**에서 변환된 연산 목록과 IR 전체를 확인할 수 있습니다.
 
@@ -86,7 +86,7 @@ docker run --rm -p 127.0.0.1:8100:8100 ghcr.io/soadri/ai-model-ir-pipeline:0.10
 | 복합 패턴 | 여러 기본 연산으로 풀린 RMSNorm, Softmax, SiLU, FFN 같은 덩어리를 식별한 결과입니다(규칙 기반). 판별 가정은 아래 「복합 패턴 판별 가정」에 있습니다. |
 | 예시 기반 식별 | 예시로 만든 패턴 템플릿으로 같은 덩어리를 따로 찾아, 규칙 기반 결과와 몇 개가 일치하는지 보여 줍니다. 템플릿이 없는 패턴(Attention)은 「템플릿 없음」으로 표시됩니다. |
 | Level 1-2 | 변환된 IR의 구조(shape, dtype, 연결 관계 등)와 표준 IR 실행 결과가 PyTorch와 일치하는지 확인합니다. 마지막 항목 **NPU 특화 IR 수치 의미(Level 2.5)**는 변환된 NPU 특화 IR을 명세(IR_SPEC.md)대로 numpy로 실행해 표준 IR 실행 결과와 비교합니다(상대 오차 0.01% 이하). 입력은 예시 입력, 그 10배, 0.01배, 절댓값의 4종이며 모두 통과해야 합니다. 크기가 다른 입력을 쓰면 RMSNorm의 eps처럼 예시 입력 하나에서는 결과에 거의 드러나지 않는 상수의 오류도 찾을 수 있습니다. 변환 규칙이 연산을 잘못 대응시키거나 속성·상수를 빠뜨리면 이 항목이 실패합니다. 해석할 수 없는 연산이 있어도 실패입니다. |
-| Level 3 | 생성된 커널을 NPU 시뮬레이터(Functional)에서 실행한 결과를 PyTorch 기준값과 비교합니다. 판정 기준은 아래 표와 같습니다. |
+| Level 3 | NPU 시뮬레이터(Functional)에서 실행한 결과를 PyTorch 기준값과 비교합니다. 기본 모델은 Decoder Layer 전체와 Attention 패턴을 NPU 특화 IR 표시대로 실행해 최종 출력과 층 안의 중간 출력 13곳을 비교하고(v0.11.0), 아래 **패턴 단위 NPU 검증**에 패턴 6종의 결과를 표시합니다. 판정 기준은 아래 표와 같습니다. |
 
 Level 3는 연산 결과의 정합성을 확인하는 단계이며, 실제 NPU에서의 실행 성능을 나타내지 않습니다.
 
@@ -113,7 +113,7 @@ Level 3는 연산 결과의 정합성을 확인하는 단계이며, 실제 NPU�
 - 통과 조건: `max_diff / max(ref_max, 분모 하한) ≤ 상대 허용 오차`. 분모 하한은 기대값이 0에 가까울 때만 작용합니다. 절대 오차와 상대 오차 중 하나만 만족하면 통과하는 방식은 쓰지 않습니다.
 - 커널을 실행하기 전에 기준 데이터(입력, 가중치, 기대값)를 체크섬 목록(`kernels/data/SHA256SUMS`)과 대조하며, 하나라도 다르면 실패입니다.
 - 측정값을 읽지 못하거나, 비교한 원소 수가 맞지 않거나, NaN·Inf가 있으면 실패입니다.
-- 실행 위치 대조(v0.10.0): 커널은 NPU 특화 IR 연산마다 실행 위치(NPU, 적재 시 배치, CPU 대체)를 기록하고, 파이프라인이 IR 표시와 대조합니다. 실행 기록이 필수인 커널(실규모 Decoder Layer·Attention 패턴)은 기록이 빠지거나 IR이 NPU로 표시한 연산을 CPU에서 계산하면 실패입니다. 결과 화면의 모듈마다 「실행 위치」가 표시됩니다.
+- 실행 위치 대조(v0.10.0): 커널은 NPU 특화 IR 연산마다 실행 위치(NPU, 적재 시 배치, CPU 대체)를 기록하고, 파이프라인이 IR 표시와 대조합니다. 실행 기록이 필수인 커널(세 규모의 Decoder Layer·Attention 패턴, 기본·중간 규모는 v0.11.0부터)은 기록이 빠지거나 IR이 NPU로 표시한 연산을 CPU에서 계산하면 실패입니다. 결과 화면의 모듈마다 「실행 위치」가 표시됩니다.
 - 커널이 없어 시험하지 못한 모듈·레이어는 통과로 세지 않습니다. 사용자 모델은 모든 레이어를 시험해 통과하면 「전체 통과」, 시험하지 못한 레이어가 있으면 「부분 검증」으로 표시합니다.
 
 <!-- tolerance-table: tests/invariants.py가 레지스트리 값과 대조합니다 -->
@@ -132,7 +132,7 @@ Level 3는 연산 결과의 정합성을 확인하는 단계이며, 실제 NPU�
 웹 화면 없이 바로 결과만 볼 수도 있습니다.
 
 ```bash
-docker run --rm ghcr.io/soadri/ai-model-ir-pipeline:0.10 python -m server.cli verify --scale sim_mid
+docker run --rm ghcr.io/soadri/ai-model-ir-pipeline:0.11 python -m server.cli verify --scale sim_mid
 ```
 
 직접 작성한 모델 파일을 분석하려면 파일을 컨테이너에 연결합니다.
@@ -140,13 +140,13 @@ docker run --rm ghcr.io/soadri/ai-model-ir-pipeline:0.10 python -m server.cli ve
 ```bash
 # macOS, Linux
 docker run --rm -v "$PWD/my_model.py:/tmp/model.py:ro" \
-  ghcr.io/soadri/ai-model-ir-pipeline:0.10 python -m server.cli convert /tmp/model.py
+  ghcr.io/soadri/ai-model-ir-pipeline:0.11 python -m server.cli convert /tmp/model.py
 ```
 
 ```powershell
 # Windows PowerShell (줄바꿈 기호가 백틱 `)
 docker run --rm -v "${PWD}\my_model.py:/tmp/model.py:ro" `
-  ghcr.io/soadri/ai-model-ir-pipeline:0.10 python -m server.cli convert /tmp/model.py
+  ghcr.io/soadri/ai-model-ir-pipeline:0.11 python -m server.cli convert /tmp/model.py
 ```
 
 <br>
