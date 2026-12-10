@@ -20,8 +20,7 @@ FROM ${PYTHON_IMAGE} AS kernel-build
 
 ARG RUST_TOOLCHAIN=nightly-2026-05-01
 ARG CARGO_BUILD_JOBS=4
-ARG TRIAL_KERNELS="pilot_golden_ffn_e2e pilot_golden_rmsnorm_e2e pilot_golden_attn_e2e pilot_golden_block_e2e \
-pilot_golden_ffn_dim64 pilot_golden_rmsnorm_dim64 pilot_golden_attn_dim64 pilot_golden_block_dim64 \
+ARG TRIAL_KERNELS="pilot_golden_block_dim16f pilot_golden_attn_dim16 pilot_golden_block_dim64f pilot_golden_attn_dim64 \
 pilot_golden_ffn_gate custom_verify_elementwise custom_verify_silu custom_verify_gelu custom_verify_relu"
 
 RUN apt-get update \
@@ -48,8 +47,8 @@ RUN python3 /tmp/collect_kernels.py /tmp/cargo-build.json /out
 
 # 빌드 확인: 체험 데이터를 넣고 커널 하나를 실제로 실행
 COPY kernels/data ./data
-RUN out=$(LD_LIBRARY_PATH=/out/lib /out/bin/pilot_golden_ffn_e2e --nocapture 2>&1); \
-    echo "$out" | tail -5; echo "$out" | grep -q "test result: ok"; echo "$out" | grep -q "^RNGD_MEASURE "
+RUN out=$(LD_LIBRARY_PATH=/out/lib /out/bin/pilot_golden_attn_dim16 --nocapture 2>&1); \
+    echo "$out" | tail -5; echo "$out" | grep -q "test result: ok"; echo "$out" | grep -q "^RNGD_MEASURE "; echo "$out" | grep -q "^RNGD_EXEC "
 
 # ─────────────────────────────────────────────────────────────────
 # wheel 받기: Release에서 내려받으며 체크섬이 다르면 빌드가 실패합니다

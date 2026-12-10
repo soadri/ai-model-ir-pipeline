@@ -114,29 +114,38 @@ pub async fn ew_un(ctx: &mut Device, op: Un, a: &[f32]) -> (Vec<f32>, usize) {
     (out, n)
 }
 
-/// 행 단위 축소 [rows, len] → [rows]. 커널 크기가 정해져 있어 지원하는 (rows, len)만 받는다.
+/// 행 단위 축소 [rows, len] → [rows]. 커널 크기가 정해져 있어, 작은 입력은 커널 크기에 맞춰 채워서 실행한다
+/// (적재 시 배치): 합은 0, 최댓값은 f32 최솟값으로 채우며 채운 행의 결과는 버린다.
+///   rows ≤ 8, len ≤ 4096 → reduce_rows_sum_r8_a4096 (RMSNorm 합)
+///   rows ≤ 256, len ≤ 8  → reduce_rows_{sum,max}_r256_a8 (Softmax 합·최댓값)
 pub async fn reduce_rows(ctx: &mut Device, op: Red, x: &[f32], rows: usize, len: usize) -> (Vec<f32>, usize, &'static str) {
     assert_eq!(x.len(), rows * len);
-    let (out2, name): (Vec<f32>, &'static str) = match (op, rows, len) {
-        (Red::Sum, 8, 4096) => {
-            let h = HostTensor::<f32, m![RSM4K, ASM4K]>::from_buf(to_bytes(x)).to_hbm(&mut ctx.pdma).await.unwrap();
+    let pad_v = if matches!(op, Red::Max) { f32::MIN } else { 0.0 };
+    let pad = |pr: usize, pl: usize| -> Vec<f32> {
+        let mut v = vec![pad_v; pr * pl];
+        for r in 0..rows { v[r * pl..r * pl + len].copy_from_slice(&x[r * len..(r + 1) * len]); }
+        v
+    };
+    let (out2, name): (Vec<f32>, &'static str) = match op {
+        Red::Sum if rows <= RSM4K::SIZE && len <= ASM4K::SIZE && len > 8 => {
+            let h = HostTensor::<f32, m![RSM4K, ASM4K]>::from_buf(to_bytes(&pad(RSM4K::SIZE, ASM4K::SIZE))).to_hbm(&mut ctx.pdma).await.unwrap();
             (launch(reduce_rows_sum_r8_a4096_kernel, (&mut *ctx, &h)).await.unwrap()
                 .to_host::<m![RSM4K, 1 # 2]>(&mut ctx.pdma).await.unwrap().into_vec(), "reduce_rows_sum_r8_a4096")
         }
-        (Red::Sum, 256, 8) => {
-            let h = HostTensor::<f32, m![RSM8, ASM8]>::from_buf(to_bytes(x)).to_hbm(&mut ctx.pdma).await.unwrap();
+        Red::Sum if rows <= RSM8::SIZE && len <= ASM8::SIZE => {
+            let h = HostTensor::<f32, m![RSM8, ASM8]>::from_buf(to_bytes(&pad(RSM8::SIZE, ASM8::SIZE))).to_hbm(&mut ctx.pdma).await.unwrap();
             (launch(reduce_rows_sum_r256_a8_kernel, (&mut *ctx, &h)).await.unwrap()
                 .to_host::<m![RSM8, 1 # 2]>(&mut ctx.pdma).await.unwrap().into_vec(), "reduce_rows_sum_r256_a8")
         }
-        (Red::Max, 256, 8) => {
-            let h = HostTensor::<f32, m![RMX8, AMX8]>::from_buf(to_bytes(x)).to_hbm(&mut ctx.pdma).await.unwrap();
+        Red::Max if rows <= RMX8::SIZE && len <= AMX8::SIZE => {
+            let h = HostTensor::<f32, m![RMX8, AMX8]>::from_buf(to_bytes(&pad(RMX8::SIZE, AMX8::SIZE))).to_hbm(&mut ctx.pdma).await.unwrap();
             (launch(reduce_rows_max_r256_a8_kernel, (&mut *ctx, &h)).await.unwrap()
                 .to_host::<m![RMX8, 1 # 2]>(&mut ctx.pdma).await.unwrap().into_vec(), "reduce_rows_max_r256_a8")
         }
         _ => panic!("reduce_rows: {:?} [{}, {}] 크기의 커널이 없음", op, rows, len),
     };
     count(false, 1);
-    (out2.iter().step_by(2).cloned().collect(), 1, name)
+    (out2.iter().step_by(2).take(rows).cloned().collect(), 1, name)
 }
 
 fn pack_bf16(data: &[f32], rows: usize, cols: usize, pr: usize, pc: usize) -> Vec<u8> {
@@ -172,8 +181,10 @@ pub async fn linear(ctx: &mut Device, x: &[f32], seq: usize, k_in: usize, n_out:
                     load_w_tile: &dyn Fn(usize, usize) -> Vec<u8>) -> (Vec<f32>, usize, usize) {
     const KC: usize = 1024;
     const FILE_K: usize = 256;
-    assert!(k_in % KC == 0, "linear: K={} 는 1,024의 배수여야 함", k_in);
-    let (kt, nt) = (k_in / KC, (n_out + 511) / 512);
+    // K가 1,024의 배수가 아니면(기본·중간 규모) 마지막 조각을 0으로 채운다. 가중치 파일은 256열 단위이며,
+    // K를 넘는 파일 자리는 0으로 둔다 (적재 시 배치).
+    let (kt, nt) = ((k_in + KC - 1) / KC, (n_out + 511) / 512);
+    let file_tiles = (k_in + FILE_K - 1) / FILE_K;
     let (mut gemms, mut adds) = (0usize, 0usize);
     let mut result = vec![0.0f32; seq * n_out];
     for ni in 0..nt {
@@ -183,6 +194,7 @@ pub async fn linear(ctx: &mut Device, x: &[f32], seq: usize, k_in: usize, n_out:
         for ki in 0..kt {
             let mut w = vec![0u8; 512 * KC * 2];
             for f in 0..KC / FILE_K {
+                if ki * (KC / FILE_K) + f >= file_tiles { break; }
                 let tile = load_w_tile(ni, ki * (KC / FILE_K) + f);
                 for r in 0..512 {
                     let dst = (r * KC + f * FILE_K) * 2;
@@ -190,7 +202,8 @@ pub async fn linear(ctx: &mut Device, x: &[f32], seq: usize, k_in: usize, n_out:
                 }
             }
             let mut xc = vec![0.0f32; seq * KC];
-            for s in 0..seq { xc[s * KC..(s + 1) * KC].copy_from_slice(&x[s * k_in + ki * KC..s * k_in + (ki + 1) * KC]); }
+            let kc = KC.min(k_in - ki * KC);
+            for s in 0..seq { xc[s * KC..s * KC + kc].copy_from_slice(&x[s * k_in + ki * KC..s * k_in + ki * KC + kc]); }
             let ah = HostTensor::<bf16, m![M1024, K1024]>::from_buf(pack_bf16(&xc, seq, KC, 16, KC)).to_hbm(&mut ctx.pdma).await.unwrap();
             let bh = HostTensor::<bf16, m![N1024, K1024]>::from_buf(w).to_hbm(&mut ctx.pdma).await.unwrap();
             let o: Vec<bf16> = launch(gemm_m16_k1024_kernel, (&mut *ctx, &ah, &bh)).await.unwrap()

@@ -91,8 +91,8 @@ def example_nodes(model_key: str):
 
     if model_key == "llama_sim_small":
         from .models import LlamaDecoderLayer
-        from .npu_direct_verify import VERIFY_PROFILES
-        c = VERIFY_PROFILES["sim_small"]
+        # 기본 모델 기본 규모와 같은 구성 (server.services.preset_verify.SCALES["sim_small"], build_base_model)
+        c = {"dim": 16, "hidden": 8, "n_heads": 1, "n_kv_heads": 1, "head_dim": 16, "seq_len": 8, "rms_eps": 1e-5}
         torch.manual_seed(42)
         model = LlamaDecoderLayer(c["dim"], c["hidden"], c["n_heads"], c["n_kv_heads"], c["head_dim"],
                                   c["seq_len"], c["rms_eps"], always_repeat_kv=True)

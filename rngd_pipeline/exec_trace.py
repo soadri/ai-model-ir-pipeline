@@ -60,6 +60,17 @@ FALLBACK_REASONS: dict[str, str] = {
 EXEC_TRACE_REQUIRED: dict[str, str] = {
     "pilot_golden_block_dim4096f": "*",              # 실규모 Decoder Layer 전체 (v0.10.0)
     "pilot_golden_attn_dim4096": "attention_0",      # 실규모 Attention 패턴 (v0.10.0)
+    "pilot_golden_block_dim64f": "*",                # 중간 규모 Decoder Layer 전체 (v0.11.0)
+    "pilot_golden_attn_dim64": "attention_0",        # 중간 규모 Attention 패턴 (v0.11.0)
+    "pilot_golden_block_dim16f": "*",                # 기본 규모 Decoder Layer 전체 (v0.11.0)
+    "pilot_golden_attn_dim16": "attention_0",        # 기본 규모 Attention 패턴 (v0.11.0)
+}
+
+# 규모별 Decoder Layer·Attention 패턴 커널과 측정 이름(기준 데이터 접두사) — v0.11.0부터 세 규모가 같은 구조
+DECODER_KERNELS: dict[str, dict[str, str]] = {
+    "sim_full":  {"block": "block_dim4096f", "attn": "attn_dim4096"},
+    "sim_mid":   {"block": "block_dim64f",   "attn": "attn_dim64"},
+    "sim_small": {"block": "block_dim16f",   "attn": "attn_dim16"},
 }
 
 
@@ -226,24 +237,36 @@ def evaluate(bin_name: str, log: str, rngd_ops: list[str] | None) -> dict:
     return {"required": required, "status": "ok" if res.ok else "fail", "reason": reason, "check": res.to_dict()}
 
 
-# 복합 패턴별 NPU 검증 근거 (v0.10.0): 성능지표 항목 4(패턴 단위 NPU 검증)를 설정값 대신 검증 결과에서 센다.
+# 복합 패턴별 NPU 검증 근거 (v0.10.0, v0.11.0부터 세 규모): 성능지표 항목 4(패턴 단위 NPU 검증)를 설정값 대신 검증 결과에서 센다.
 # 패턴 하나가 「NPU 검증됨」이려면 (1) 그 패턴 그룹의 IR 연산이 모두 실행 기록과 IR 표시가 맞고 CPU에서 실행한
 # 연산이 없으며(CPU 대체 포함), (2) 패턴 출력을 기준값과 비교한 판정 대상이 모두 통과해야 한다.
-PATTERN_EVIDENCE: dict[str, dict] = {
-    "RMSNORM":   {"bin": "pilot_golden_block_dim4096f", "groups": ["rmsnorm_0", "rmsnorm_1"],
-                  "targets": ["block_dim4096f_normed1", "block_dim4096f_normed2"]},
-    "ATTENTION": {"bin": "pilot_golden_attn_dim4096", "groups": ["attention_0"],
-                  "targets": ["attn_dim4096", "attn_dim4096_core"]},
-    "SOFTMAX":   {"bin": "pilot_golden_block_dim4096f", "groups": ["softmax_0"], "targets": ["block_dim4096f_softmax"]},
-    "SILU":      {"bin": "pilot_golden_block_dim4096f", "groups": ["silu_0"], "targets": ["block_dim4096f_silu"]},
-    "RESIDUAL":  {"bin": "pilot_golden_block_dim4096f", "groups": ["residual_0", "residual_1"],
-                  "targets": ["block_dim4096f_h1", "block_dim4096f"]},
-    "FFN":       {"bin": "pilot_golden_block_dim4096f", "groups": ["ffn_0"], "targets": ["block_dim4096f_down"]},
-}
+def pattern_evidence(block: str, attn: str) -> dict[str, dict]:
+    """Decoder Layer 커널(측정 이름 block)과 Attention 패턴 커널(attn)로 패턴별 근거를 만든다."""
+    bb, ab = f"pilot_golden_{block}", f"pilot_golden_{attn}"
+    return {
+        "RMSNORM":   {"bin": bb, "groups": ["rmsnorm_0", "rmsnorm_1"], "targets": [f"{block}_normed1", f"{block}_normed2"]},
+        "ATTENTION": {"bin": ab, "groups": ["attention_0"], "targets": [attn, f"{attn}_core"]},
+        "SOFTMAX":   {"bin": bb, "groups": ["softmax_0"], "targets": [f"{block}_softmax"]},
+        "SILU":      {"bin": bb, "groups": ["silu_0"], "targets": [f"{block}_silu"]},
+        "RESIDUAL":  {"bin": bb, "groups": ["residual_0", "residual_1"], "targets": [f"{block}_h1", block]},
+        "FFN":       {"bin": bb, "groups": ["ffn_0"], "targets": [f"{block}_down"]},
+    }
 
 
-def pattern_verification(checks: list[dict], rngd_ops: list[str] | None) -> dict:
-    """Level 3 결과(실행 위치 대조 포함)에서 패턴별 NPU 검증 여부를 정한다."""
+PATTERN_EVIDENCE: dict[str, dict] = pattern_evidence(**DECODER_KERNELS["sim_full"])   # 이전 호출 방식 호환 (실규모)
+
+
+def _evidence_for(checks: list[dict]) -> dict[str, dict]:
+    bins = {c.get("e2e_bin") for c in checks}
+    for k in DECODER_KERNELS.values():
+        if f"pilot_golden_{k['block']}" in bins:
+            return pattern_evidence(**k)
+    return PATTERN_EVIDENCE
+
+
+def pattern_verification(checks: list[dict], rngd_ops: list[str] | None, evidence: dict | None = None) -> dict:
+    """Level 3 결과(실행 위치 대조 포함)에서 패턴별 NPU 검증 여부를 정한다. evidence를 주지 않으면 결과의 커널로 규모를 정한다."""
+    evidence = evidence or _evidence_for(checks)
     ir = parse_ir_ops(rngd_ops or [])
     passed: dict[str, bool] = {}
     by_bin: dict[str, dict] = {}
@@ -254,7 +277,7 @@ def pattern_verification(checks: list[dict], rngd_ops: list[str] | None) -> dict
             passed[st["target"]] = bool(st.get("passed"))
         by_bin[c.get("e2e_bin")] = c
     out = {}
-    for name, ev in PATTERN_EVIDENCE.items():
+    for name, ev in evidence.items():
         c = by_bin.get(ev["bin"])
         idxs = [o.idx for o in ir if any(g in o.fusion for g in ev["groups"])]
         reasons = []
