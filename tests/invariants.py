@@ -86,15 +86,30 @@ def main() -> int:
     by_bin: dict[str, list[str]] = {}
     for t, info in targets.items():
         by_bin.setdefault(info["kernel_bin"], []).append(t)
+    # 규모 공통 실행 함수(llama_npu.rs의 run_block·run_attn)가 내는 측정 이름 (v0.11.0)
+    ln_code = "\n".join(line.split("//")[0] for line in (src / "llama_npu.rs").read_text(encoding="utf-8").splitlines())
+    scale_names = {n: (p, a) for n, p, a in re.findall(
+        r'pub const (\w+): Scale = Scale \{.*?prefix: "([^"]+)", attn: "([^"]+)"', ln_code, re.S)}
+    rb = ln_code[ln_code.index("pub async fn run_block"):ln_code.index("pub async fn run_attn")]
+    block_stages = re.findall(r'report_measure\(&m\("(\w+)"\)', rb)
+    check(len(scale_names) == 3 and len(block_stages) == 13, "공통 실행 함수: 규모 3개, 중간 출력 13곳",
+          f"{sorted(scale_names)}, {block_stages}")
     for b, ts in sorted(by_bin.items()):
         text = (src / f"{b}.rs").read_text(encoding="utf-8")
         code = "\n".join(line.split("//")[0] for line in text.splitlines())
-        missing = [t for t in ts if f'report_measure("{t}"' not in code]
+        emitted = set(re.findall(r'report_measure\("([^"]+)"', code))
+        for m in re.finditer(r"run_block\(&mut ctx, &(\w+)\)", code):
+            pre = scale_names[m.group(1)][0]
+            emitted |= {pre} | {f"{pre}_{st}" for st in block_stages}
+        for m in re.finditer(r"run_attn\(&mut ctx, &(\w+)\)", code):
+            at = scale_names[m.group(1)][1]
+            emitted |= {at, f"{at}_core"}
+        missing = [t for t in ts if t not in emitted]
         asserts = re.findall(r"assert(?:_eq|_ne)?!\s*\(", code)
         check(not missing and not asserts, f"{b}", f"측정값 출력 없음 {missing}, assert {len(asserts)}개")
     tp = code_only(ROOT / "rngd_pipeline" / "tolerance_policy.py")
     check(not re.search(r"MODULE_TOLERANCE|SCALE_FACTOR|v06_scale|abs_tol", tp), "판정 함수에 허용 오차 상수·배율 없음")
-    for f in ("npu_direct_verify.py", "custom_npu_verify.py"):
+    for f in ("custom_npu_verify.py",):
         t = code_only(ROOT / "rngd_pipeline" / f)
         check(not re.search(r"check_tolerance|v06_scale|max_diff\s*<\s*0\.0", t), f"{f}에 별도 판정 경로 없음")
     t = code_only(ROOT / "server" / "services" / "preset_verify.py")
@@ -114,16 +129,16 @@ def main() -> int:
           "f32 커널 실측 오차(상대 1.1e-7) → 통과")
     check(judge("relu", parse_measures(measure("relu", 0.0, 0.0))["relu"]).passed, "기대값이 모두 0이고 오차 0 → 통과 (분모 하한)")
     check(not judge("relu", parse_measures(measure("relu", 1e-4, 0.0))["relu"]).passed, "기대값 0, 오차 1e-4 → 실패 (분모 하한 0.001의 0.1%)")
-    check(not judge_kernel_output("ffn_dim64", True, "max_diff=0.01 ref_max=1.0").passed, "측정값 줄 없음 → 실패")
-    check(not judge_kernel_output("ffn_dim64", True, measure("ffn_dim64", 0.0, 1.0, n=64, n_c=8)).passed,
+    check(not judge_kernel_output("block_dim64f", True, "max_diff=0.01 ref_max=1.0").passed, "측정값 줄 없음 → 실패")
+    check(not judge_kernel_output("block_dim64f", True, measure("block_dim64f", 0.0, 1.0, n=64, n_c=8)).passed,
           "일부 원소만 비교(M-06c 유형) → 실패")
-    check(not judge_kernel_output("ffn_dim64", True, measure("ffn_dim64", 0.0, 1.0, n=64, n_a=63)).passed, "원소 수 불일치 → 실패")
-    check(not judge_kernel_output("ffn_dim64", True, measure("ffn_dim64", 0.0, 1.0, nonfinite=1)).passed, "NaN 포함 → 실패")
-    check(not judge_kernel_output("ffn_dim64", False, measure("ffn_dim64", 0.0, 1.0)).passed, "커널 실행 실패 → 실패")
-    dup = measure("ffn_dim64", 0.0, 1.0) + "\n" + measure("ffn_dim64", 0.0, 1.0)
-    check(not judge_kernel_output("ffn_dim64", True, dup).passed, "같은 측정값 두 번 → 실패")
+    check(not judge_kernel_output("block_dim64f", True, measure("block_dim64f", 0.0, 1.0, n=64, n_a=63)).passed, "원소 수 불일치 → 실패")
+    check(not judge_kernel_output("block_dim64f", True, measure("block_dim64f", 0.0, 1.0, nonfinite=1)).passed, "NaN 포함 → 실패")
+    check(not judge_kernel_output("block_dim64f", False, measure("block_dim64f", 0.0, 1.0)).passed, "커널 실행 실패 → 실패")
+    dup = measure("block_dim64f", 0.0, 1.0) + "\n" + measure("block_dim64f", 0.0, 1.0)
+    check(not judge_kernel_output("block_dim64f", True, dup).passed, "같은 측정값 두 번 → 실패")
     check(not judge_kernel_output("unknown_target", True, measure("unknown_target", 0.0, 1.0)).passed, "레지스트리에 없는 대상 → 실패")
-    check(not judge_kernel_output("ffn_dim64", True, measure("ffn_dim64", 0.0, 1.0), {"ok": False, "reason": "x"}).passed,
+    check(not judge_kernel_output("block_dim64f", True, measure("block_dim64f", 0.0, 1.0), {"ok": False, "reason": "x"}).passed,
           "체크섬 불일치 → 실행 결과와 관계없이 실패")
 
     print("5. 기준 데이터 체크섬 (F-18, M-07·M-08 회귀)")
@@ -139,14 +154,14 @@ def main() -> int:
         shutil.copytree(config.KERNEL_DIR / "src", tmp / "src")
         orig = config.KERNEL_DATA_DIR
         config.KERNEL_DATA_DIR = tmp / "data"
-        f = tmp / "data" / "attn_dim64_expected.bin"
+        f = tmp / "data" / "block_dim64f_stage_o.bin"
         b = bytearray(f.read_bytes()); b[0] ^= 0x01; f.write_bytes(bytes(b))
         check(not data_integrity.verify(targets["attn_dim64"]["data_globs"])["ok"], "기대값 1비트 변경 → 실패")
-        f = tmp / "data" / "block_dim64_q_proj.bin"
+        f = tmp / "data" / "block_dim64f_q_proj_n0_t0.bin"
         f.write_bytes(bytes(len(f.read_bytes())))
-        check(not data_integrity.verify(targets["block_dim64"]["data_globs"])["ok"], "가중치 파일을 0으로 → 실패")
-        (tmp / "data" / "ffn_dim64_wd.bin").unlink()
-        check(not data_integrity.verify(targets["ffn_dim64"]["data_globs"])["ok"], "기준 데이터 파일 삭제 → 실패")
+        check(not data_integrity.verify(targets["block_dim64f"]["data_globs"])["ok"], "가중치 파일을 0으로 → 실패")
+        (tmp / "data" / "block_dim16f_ffn_down_n0_t0.bin").unlink()
+        check(not data_integrity.verify(targets["block_dim16f"]["data_globs"])["ok"], "기준 데이터 파일 삭제 → 실패")
         config.KERNEL_DATA_DIR = orig
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -233,6 +248,18 @@ def main() -> int:
         src = (ROOT / "kernels" / m.group(1)).read_text(encoding="utf-8") if m else ""
         check("report_exec(" in src or "llama_npu::" in src,
               f"실행 기록 필수 커널 {bin_name}이 실행 기록을 남기는 함수(report_exec, llama_npu)를 씀")
+
+    # v0.11.0: 세 규모의 기본 모델 Level 3 커널은 모두 실행 기록 필수이고, 패턴 근거의 판정 대상이 레지스트리에 있음
+    for scale, k in et.DECODER_KERNELS.items():
+        check(et.EXEC_TRACE_REQUIRED.get(f"pilot_golden_{k['block']}") == "*"
+              and et.EXEC_TRACE_REQUIRED.get(f"pilot_golden_{k['attn']}") == "attention_0",
+              f"{scale}: Decoder Layer·Attention 패턴 커널이 실행 기록 필수")
+        ev = et.pattern_evidence(**k)
+        miss = [t for e in ev.values() for t in e["targets"] if t not in targets]
+        check(not miss, f"{scale}: 패턴 근거의 판정 대상이 모두 레지스트리에 있음", str(miss))
+    level3_bins = {info["kernel_bin"] for info in targets.values() if info["data_globs"]}
+    check(level3_bins <= set(et.EXEC_TRACE_REQUIRED), "기준 데이터로 판정하는 Level 3 커널은 모두 실행 기록 필수",
+          str(sorted(level3_bins - set(et.EXEC_TRACE_REQUIRED))))
 
     print(f"\n{'불변식 모두 만족' if not FAILS else f'위반 {len(FAILS)}건: {FAILS}'}")
     return 1 if FAILS else 0

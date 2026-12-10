@@ -196,22 +196,6 @@ name = "pilot_golden_attn_sv"
 path = "src/pilot_golden_attn_sv.rs"
 
 [[bin]]
-name = "pilot_golden_ffn_e2e"
-path = "src/pilot_golden_ffn_e2e.rs"
-
-[[bin]]
-name = "pilot_golden_rmsnorm_e2e"
-path = "src/pilot_golden_rmsnorm_e2e.rs"
-
-[[bin]]
-name = "pilot_golden_attn_e2e"
-path = "src/pilot_golden_attn_e2e.rs"
-
-[[bin]]
-name = "pilot_golden_block_e2e"
-path = "src/pilot_golden_block_e2e.rs"
-
-[[bin]]
 name = "pilot_golden_reduce_sum"
 path = "src/pilot_golden_reduce_sum.rs"
 
@@ -260,14 +244,6 @@ path = "src/pilot_golden_ffn_dim32.rs"
 # path = "src/tiled_matmul_k256_n128_host.rs"
 
 [[bin]]
-name = "pilot_golden_ffn_dim64"
-path = "src/pilot_golden_ffn_dim64.rs"
-
-[[bin]]
-name = "pilot_golden_rmsnorm_dim64"
-path = "src/pilot_golden_rmsnorm_dim64.rs"
-
-[[bin]]
 name = "pilot_golden_ffn_down_k8"
 path = "src/pilot_golden_ffn_down_k8.rs"
 
@@ -290,10 +266,6 @@ path = "src/custom_verify_silu.rs"
 [[bin]]
 name = "pilot_golden_attn_dim64"
 path = "src/pilot_golden_attn_dim64.rs"
-
-[[bin]]
-name = "pilot_golden_block_dim64"
-path = "src/pilot_golden_block_dim64.rs"
 
 [[bin]]
 name = "pilot_golden_block_dim128"
@@ -374,3 +346,15 @@ path = "src/custom_verify_relu.rs"
 [[bin]]
 name = "probe_sim"
 path = "src/probe_sim.rs"
+
+[[bin]]
+name = "pilot_golden_block_dim64f"
+path = "src/pilot_golden_block_dim64f.rs"
+
+[[bin]]
+name = "pilot_golden_block_dim16f"
+path = "src/pilot_golden_block_dim16f.rs"
+
+[[bin]]
+name = "pilot_golden_attn_dim16"
+path = "src/pilot_golden_attn_dim16.rs"

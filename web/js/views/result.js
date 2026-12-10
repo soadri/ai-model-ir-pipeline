@@ -246,7 +246,7 @@ function patternsCard(v) {
   if (!p?.patterns) return null;
   const all = p.verified === p.total;
   return h("div", { class: "card" },
-    h("header", {}, h("h3", {}, "패턴 단위 NPU 검증", h("small", {}, "실규모 결과에서 산출")),
+    h("header", {}, h("h3", {}, "패턴 단위 NPU 검증", h("small", {}, "Level 3 결과에서 산출")),
       all ? h("span", { class: "badge pass" }, icon("check"), `${p.verified} / ${p.total}`)
           : h("span", { class: "badge warn" }, icon("warn"), `${p.verified} / ${p.total}`)),
     h("div", { class: "table-wrap" }, h("table", { class: "t" },

@@ -100,7 +100,9 @@ def _graphs():
 
     from .e2e_pipeline import extract_dataflow, rewrite_to_rngd
     from .models import LlamaDecoderLayer
-    from .npu_direct_verify import VERIFY_PROFILES
+    # 기본 모델 기본·중간 규모와 같은 구성 (server.services.preset_verify.SCALES)
+    profiles = {"sim_small": {"dim": 16, "hidden": 8, "n_heads": 1, "n_kv_heads": 1, "head_dim": 16, "seq_len": 8, "rms_eps": 1e-5},
+                "sim_mid": {"dim": 64, "hidden": 128, "n_heads": 8, "n_kv_heads": 2, "head_dim": 8, "seq_len": 8, "rms_eps": 1e-5}}
 
     def nodes_of(model, x):
         module = Module.parse(str(torch_mlir.compile(model.eval(), (x,), output_type="linalg-on-tensors",
@@ -109,7 +111,7 @@ def _graphs():
         return extract_dataflow(module)
 
     for scale, title in (("sim_small", "Llama Decoder Layer · 기본 규모"), ("sim_mid", "Llama Decoder Layer · 중간 규모 GQA")):
-        c = VERIFY_PROFILES[scale]
+        c = profiles[scale]
         torch.manual_seed(42)
         m = LlamaDecoderLayer(c["dim"], c["hidden"], c["n_heads"], c["n_kv_heads"], c["head_dim"], c["seq_len"],
                               c["rms_eps"], always_repeat_kv=True)

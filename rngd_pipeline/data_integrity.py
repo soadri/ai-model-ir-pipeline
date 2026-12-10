@@ -129,8 +129,7 @@ def write_manifest(data_dir: Path | None = None, extra: list[str] | None = None)
 
 def _main(argv: list[str]) -> int:
     if "--write" in argv:
-        extra = ["../src/reference_data_golden_rmsnorm_e2e.rs", "../src/reference_data_rmsnorm_dim64.rs"]
-        out = write_manifest(extra=extra)
+        out = write_manifest()
         print(f"체크섬 목록 작성: {out} ({len(load_manifest(out))}개)")
         return 0
     from . import registry

@@ -22,7 +22,7 @@ docker run --rm -p 127.0.0.1:8100:8100 ai-model-ir-pipeline:dev
 
 | 단계 | 하는 일 |
 |:--|:--|
-| 커널 빌드 | Rust 툴체인(nightly-2026-05-01)과 furiosa-opt로 체험용 커널 13개를 컴파일하고, 체험 데이터로 커널 하나를 실제로 실행해 확인 |
+| 커널 빌드 | Rust 툴체인(nightly-2026-05-01)과 furiosa-opt로 체험용 커널 9개를 컴파일하고, 체험 데이터로 커널 하나를 실제로 실행해 확인 |
 | wheel 받기 | 저장소의 [build-deps-1 릴리즈](https://github.com/soadri/ai-model-ir-pipeline/releases/tag/build-deps-1)에서 torch·torch-mlir wheel을 받음. SHA-256이 다르면 빌드가 멈춤 |
 | 실행 이미지 | Python 의존성, 컴파일된 커널, 체험 데이터, 파이프라인 코드를 담음. Rust 툴체인은 포함하지 않음 |
 
@@ -132,7 +132,7 @@ python3 -c "import secrets; print(secrets.token_urlsafe(24))"
 # 토큰 파일을 쓰는 예 (컨테이너의 /data 볼륨에 둠)
 echo "nota:<만든 토큰>" >> convert_tokens && chmod 600 convert_tokens
 docker run -d -p 8100:8100 -v "$PWD:/data" -e RNGD_CONVERT_TOKEN_FILE=/data/convert_tokens \
-  ghcr.io/soadri/ai-model-ir-pipeline:0.10
+  ghcr.io/soadri/ai-model-ir-pipeline:0.11
 ```
 
 토큰을 설정한 서버에서는 대시보드의 사용자 모델 화면에 토큰 입력칸이 나타나고, API로 호출할 때는 `X-Access-Token` 헤더에 토큰을 넣습니다.
