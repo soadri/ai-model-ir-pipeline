@@ -191,6 +191,7 @@ def _run_level3_full_scale() -> dict:
             "test_data": _test_data("block_dim4096f"),
             "elapsed_s": scale_info["elapsed_s"],
             "data_injected": False,
+            "exec_log": "\n".join(l for l in output.splitlines() if l.startswith("RNGD_EXEC ")),
         }],
         "elapsed_s": scale_info["elapsed_s"],
     }
@@ -218,7 +219,7 @@ def run_level3(scale: str = DEFAULT_SCALE) -> dict:
              "detail": r.detail, "elapsed_s": r.elapsed_s, "data_injected": r.data_injected,
              "rel_err_pct": r.rel_err_pct, "judgment": r.judgment, "status": r.status,
              "data_source": r.data_source, "criterion": r.criterion, "integrity": r.integrity,
-             "n_compared": r.n_compared, "test_data": r.test_data}
+             "n_compared": r.n_compared, "test_data": r.test_data, "exec_log": r.exec_log}
             for r in report.module_results
         ],
         "all_passed": report.all_passed,
@@ -227,6 +228,27 @@ def run_level3(scale: str = DEFAULT_SCALE) -> dict:
         "total": len(report.module_results),
         "elapsed_s": report.total_elapsed_s,
     }
+
+
+def attach_exec_trace(level3: dict, rngd_ops: list[str] | None) -> None:
+    """Level 3 모듈마다 실행 기록을 IR 표시와 대조해 붙인다 (v0.10.0, exec_trace).
+
+    실행 기록이 필수인 커널(exec_trace.EXEC_TRACE_REQUIRED)은 기록이 없거나 어긋나면 그 모듈을 실패로 바꾼다.
+    """
+    from rngd_pipeline import exec_trace
+    checks = level3.get("checks") or []
+    for c in checks:
+        log = c.pop("exec_log", "") or ""
+        if c.get("e2e_bin") in (None, "N/A"):
+            continue
+        ev = exec_trace.evaluate(c["e2e_bin"], log, rngd_ops)
+        c["exec_trace"] = ev
+        if ev["required"] and ev["status"] != "ok" and c.get("status") == "PASS":
+            c["passed"], c["status"] = False, "FAIL"
+            c["judgment"] = f"{c.get('judgment') or ''} / 실행 위치 대조 실패: {ev['reason']}"
+    if checks:
+        level3["pass_count"] = sum(1 for c in checks if c.get("status") == "PASS")
+        level3["all_passed"] = all(c.get("status") == "PASS" for c in checks)
 
 
 # ── 스냅샷 비교 (선택) ─────────────────────────────────────────────
@@ -409,6 +431,7 @@ def run_all(scale: str = DEFAULT_SCALE) -> dict:
     level12 = run_level12(scale)
     level3 = run_level3(scale)
     ir_data, marker_details = _ir_detail(scale)
+    attach_exec_trace(level3, (ir_data or {}).get("rngd_ops"))
 
     result = {
         "level12": level12,

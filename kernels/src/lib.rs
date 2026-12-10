@@ -36,6 +36,21 @@ pub fn report_measure(name: &str, expected: &[f32], actual: &[f32]) {
     );
 }
 
+/// 실행 기록 (v0.10.0): NPU 특화 IR 연산(번호 = rngd.* 연산의 순서)을 어디서 실행했는지 한 줄로 출력한다.
+/// 판정은 Python(rngd_pipeline/exec_trace.py)이 IR 표시와 대조해서 한다.
+///   expect  : IR 연산의 종류와 op 속성 ("elementwise.pow2", "gemm", "reduce.sum" ...). IR이 바뀌어
+///             번호가 어긋나면 대조에서 실패하도록 함께 적는다.
+///   place   : "npu" | "layout" | "cpu_fallback" | "cpu"
+///   kernel  : 실행한 vISA 커널 이름 (CPU이면 함수 이름)
+///   launches: 그 연산을 위해 실행한 커널 횟수
+pub fn report_exec(ops: &[usize], expect: &str, place: &str, kernel: &str, launches: usize, note: &str) {
+    let ops_s: Vec<String> = ops.iter().map(|i| i.to_string()).collect();
+    println!(
+        "RNGD_EXEC {{\"ops\":[{}],\"expect\":\"{}\",\"place\":\"{}\",\"kernel\":\"{}\",\"launches\":{},\"note\":\"{}\"}}",
+        ops_s.join(","), expect, place, kernel, launches, note.replace('"', "'")
+    );
+}
+
 /// 0.6 migration helper: convert typed slice to Vec<u8>
 pub fn to_bytes<T>(data: &[T]) -> Vec<u8> {
     unsafe {

@@ -213,6 +213,7 @@ class DirectVerifyResult:
     integrity: dict | None = None      # 기준 데이터 체크섬 확인 결과
     n_compared: int | None = None      # 비교한 원소 수
     test_data: str = ""                # 시험 데이터 형태 (레지스트리 judgment_targets.note)
+    exec_log: str = ""                 # 커널의 실행 기록 줄(RNGD_EXEC), IR 표시와의 대조는 exec_trace (v0.10.0)
 
 
 # (프로파일 커널 키, 표시 이름, fusion 그룹, 캡처 이름, 연산 체인)
@@ -238,7 +239,7 @@ def verify_module(key, label, fusion, chain, profile, out_shape) -> DirectVerify
         )
     bin_name = cfg["bin"]
     target = bin_name.removeprefix("pilot_golden_")
-    results, elapsed, _log = run_and_judge(bin_name, [target], timeout=cfg.get("timeout"))
+    results, elapsed, log = run_and_judge(bin_name, [target], timeout=cfg.get("timeout"))
     j = results[target]
     from . import registry
     test_data = (registry.load_judgment_targets().get(target) or {}).get("note") or ""
@@ -249,6 +250,7 @@ def verify_module(key, label, fusion, chain, profile, out_shape) -> DirectVerify
         rel_err_pct=j.rel_err_pct, judgment=j.reason, data_source=_DATA_SOURCE,
         criterion={"family": j.family, "rel_tol": j.rel_tol, "ref_floor": j.ref_floor},
         integrity=j.integrity, n_compared=j.n_compared, test_data=test_data,
+        exec_log="\n".join(l for l in (log or "").splitlines() if l.startswith("RNGD_EXEC ")),
     )
 
 
