@@ -58,8 +58,9 @@ export function normalizePreset(d, requested) {
       rows: (l3.checks || []).map((c) => ({
         name: c.module, chain: String(c.detail || "").split(". ")[0], kernel: c.e2e_bin,
         diff: c.max_diff, rel: c.rel_err_pct, judgment: c.judgment, ok: c.passed,
-        status: c.status || (c.passed ? "PASS" : "FAIL"), testData: c.test_data,
+        status: c.status || (c.passed ? "PASS" : "FAIL"), testData: c.test_data, exec: c.exec_trace,
       })),
+      patterns: l3.pattern_verification,
     },
     ir: { linalg: filterDense(ir.linalg_ir_full || ir.linalg_preview), npu: ir.rngd_ir_full || filterDense(ir.rngd_preview),
           npuOps: ir.rngd_ops || [] },
@@ -205,7 +206,7 @@ function level3Card(v) {
         h("thead", {}, h("tr", {}, h("th", {}, "모듈"), h("th", { style: "text-align:right" }, "오차"), h("th", {}, "판정"))),
         h("tbody", {}, v.l3.rows.map((r) => h("tr", { title: r.judgment || null },
           h("td", {}, h("b", {}, r.name), h("span", { class: "small" }, r.chain), h("span", { class: "small mono" }, r.kernel),
-            r.testData ? h("span", { class: "small" }, `시험 데이터: ${r.testData}`) : null),
+            r.testData ? h("span", { class: "small" }, `시험 데이터: ${r.testData}`) : null, execLine(r.exec)),
           h("td", { class: "num" }, r.rel !== undefined && r.rel !== null ? [`상대 ${fmt.pct(r.rel)}`, h("span", { class: "small" }, `최대 ${fmt.num(r.diff)}`)] : fmt.num(r.diff)),
           h("td", {}, r.status === "SKIP" ? h("span", { class: "badge warn" }, icon("warn"), "검증 안 됨") : badge(r.ok))))))),
       h("p", { class: "small", style: "margin:10px 0 0" },
@@ -222,6 +223,41 @@ function level3Card(v) {
         h("td", { title: r.judgment || null }, r.ok === undefined || r.ok === null
           ? h("span", { class: "badge warn" }, icon("warn"), "검증 안 됨") : badge(r.ok))))))),
     v.l3.layers.length ? null : h("p", { class: "hint" }, "시뮬레이터로 검증할 수 있는 레이어(Linear, Norm, SiLU)가 없습니다."));
+}
+
+// 실행 위치 대조 (v0.10.0): 커널이 IR 연산마다 남긴 실행 위치를 IR 표시와 대조한 결과
+function execLine(e) {
+  if (!e) return null;
+  const s = e.check?.summary;
+  if (e.status === "ok" && s) {
+    return h("span", { class: "small", title: e.reason },
+      `실행 위치: NPU ${s.npu} · 적재 시 배치 ${s.layout} · CPU 대체 ${s.cpu_fallback} (연산 ${s.total}개, IR 표시와 일치)`);
+  }
+  if (e.status === "none") return h("span", { class: "small", title: e.reason }, "실행 위치: 기록 없음 (IR 표시대로 실행하도록 바꾸기 전의 커널)");
+  return h("span", { class: "small", title: (e.check?.issues || []).join("\n") || e.reason },
+    badge(false, "", "실행 위치 불일치"), ` ${e.reason}`);
+}
+
+const PATTERN_NAMES = { RMSNORM: "RMSNorm", ATTENTION: "Attention", SOFTMAX: "Softmax", SILU: "SiLU", RESIDUAL: "Residual", FFN: "FFN" };
+
+// 복합 패턴별 NPU 검증 (v0.10.0, 실규모): 패턴 연산이 모두 IR 표시대로 NPU에서 실행되고 패턴 출력이 기준값과 맞는지
+function patternsCard(v) {
+  const p = v.l3?.patterns;
+  if (!p?.patterns) return null;
+  const all = p.verified === p.total;
+  return h("div", { class: "card" },
+    h("header", {}, h("h3", {}, "패턴 단위 NPU 검증", h("small", {}, "실규모 결과에서 산출")),
+      all ? h("span", { class: "badge pass" }, icon("check"), `${p.verified} / ${p.total}`)
+          : h("span", { class: "badge warn" }, icon("warn"), `${p.verified} / ${p.total}`)),
+    h("div", { class: "table-wrap" }, h("table", { class: "t" },
+      h("thead", {}, h("tr", {}, h("th", {}, "패턴"), h("th", { style: "text-align:right" }, "IR 연산"), h("th", {}, "근거"), h("th", {}, "결과"))),
+      h("tbody", {}, Object.entries(p.patterns).map(([k, r]) => h("tr", {},
+        h("td", {}, h("b", {}, PATTERN_NAMES[k] || k), h("span", { class: "small mono" }, r.kernel)),
+        h("td", { class: "num" }, `${r.ops}개`),
+        h("td", {}, r.reason, h("span", { class: "small mono" }, (r.targets || []).join(", "))),
+        h("td", {}, badge(r.verified))))))),
+    h("p", { class: "small", style: "margin:10px 0 0" },
+      "패턴 그룹의 IR 연산이 모두 IR 표시대로 NPU에서 실행되었고(CPU 실행 없음), 패턴 출력을 기준값과 비교한 판정이 모두 통과하면 검증된 것으로 셉니다."));
 }
 
 function refsCard(v) {
@@ -243,6 +279,7 @@ function verifySection(v) {
   return h("section", { class: "section" },
     h("header", {}, h("h2", {}, "검증")),
     h("div", { class: "verify" }, level12Card(v), level3Card(v)),
+    v.kind === "preset" ? patternsCard(v) : null,
     refsCard(v),
     h("div", { class: "note" }, icon("info"),
       h("span", {}, "Level 3는 NPU 시뮬레이터(Functional)에서 연산 결과의 정합성을 확인하며, 실제 NPU의 실행 성능을 나타내지 않습니다.",

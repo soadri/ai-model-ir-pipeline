@@ -23,7 +23,9 @@ from server import storage
 SCALES = {
     "sim_small": dict(dim=16, hidden=8, n_heads=1, n_kv_heads=1, head_dim=16, seq=8),
     "sim_mid": dict(dim=64, hidden=128, n_heads=8, n_kv_heads=2, head_dim=8, seq=8),
-    "sim_full": dict(dim=4096, hidden=14336, n_heads=32, n_kv_heads=8, head_dim=128, seq=8),
+    # 실규모는 인과 마스크를 적용한다 (v0.10.0): 실규모 Level 3 커널·기준 데이터와 같은 계산을 IR로 변환하도록.
+    # 기본·중간 규모 커널과 기준 데이터는 마스크가 없으므로 그대로 둔다.
+    "sim_full": dict(dim=4096, hidden=14336, n_heads=32, n_kv_heads=8, head_dim=128, seq=8, causal=True),
 }
 DEFAULT_SCALE = "sim_small"
 
@@ -44,6 +46,24 @@ _SNAPSHOT_DIR = os.environ.get("RNGD_SNAPSHOT_DIR")
 
 def _scale(scale: str) -> dict:
     return SCALES.get(scale, SCALES[DEFAULT_SCALE])
+
+
+def build_base_model(scale: str = DEFAULT_SCALE):
+    """기본 모델과 예시 입력을 만든다 — Level 1-2, IR 미리보기, 실규모 기준 데이터 생성이 모두 이 함수를 쓴다.
+
+    seed 고정 (2차 자체 점검 F-05): 실행마다 가중치·입력이 같다. 순서(seed → 모델 → 입력)를 바꾸면
+    가중치·입력이 달라지므로, 바꾸면 실규모 기준 데이터를 다시 만들어야 한다(kernels/tools/gen_dim4096f_data.py).
+    기존 대시보드 기준 모델 구성 유지: seq 길이만큼의 RoPE 버퍼, n_rep=1이어도 KV 반복.
+    """
+    import torch
+    from rngd_pipeline.models import LlamaDecoderLayer
+    sd = _scale(scale)
+    torch.manual_seed(42)
+    model = LlamaDecoderLayer(sd["dim"], sd["hidden"], sd["n_heads"], sd["n_kv_heads"],
+                              sd["head_dim"], sd["seq"], always_repeat_kv=True, causal=sd.get("causal", False))
+    model.eval()
+    x = torch.randn(1, sd["seq"], sd["dim"])
+    return model, x
 
 
 def filter_dense_constants(ir_text: str) -> str:
@@ -75,20 +95,12 @@ def _marker_details(model, x) -> dict:
 
 def run_level12(scale: str = DEFAULT_SCALE) -> dict:
     """IR 변환 정합성 검증 (Level 1-2)"""
-    import torch
-    from rngd_pipeline.models import LlamaDecoderLayer
     from rngd_pipeline.verify_transform import verify_transform
 
     sd = _scale(scale)
-    # seed 고정 (2차 자체 점검 F-05): 실행마다 가중치·입력이 달라져 수치가 흔들리지 않게 함
-    torch.manual_seed(42)
-    # 기존 대시보드 기준 모델 구성 유지: seq 길이만큼의 RoPE 버퍼, n_rep=1이어도 KV 반복
-    model = LlamaDecoderLayer(sd["dim"], sd["hidden"], sd["n_heads"], sd["n_kv_heads"],
-                              sd["head_dim"], sd["seq"], always_repeat_kv=True)
-    model.eval()
-    x = torch.randn(1, sd["seq"], sd["dim"])
+    model, x = build_base_model(scale)
     model_name = (f"LlamaDecoderLayer(dim={sd['dim']}, hidden={sd['hidden']}, n_heads={sd['n_heads']}, "
-                  f"n_kv_heads={sd['n_kv_heads']}, GQA+RoPE)")
+                  f"n_kv_heads={sd['n_kv_heads']}, GQA+RoPE{'+CausalMask' if sd.get('causal') else ''})")
     result = verify_transform(model, x, model_name, expect=LEVEL12_EXPECT)
 
     return {
@@ -125,74 +137,119 @@ def _test_data(target: str) -> str:
 
 
 def _run_level3_full_scale() -> dict:
-    """sim_full: 실규모 Decoder Layer 커널 단일 실행 (판정은 다른 규모와 같은 경로)"""
+    """sim_full: 실규모 Decoder Layer 전체와 Attention 패턴을 각각 실행 (v0.10.0, 판정은 다른 규모와 같은 경로).
+
+    두 커널 모두 NPU 특화 IR 표시대로 실행하며(실행 기록 RNGD_EXEC), 실행 위치 대조는 run_all의
+    attach_exec_trace가 한다. 기준 데이터: kernels/tools/gen_dim4096f_data.py.
+    """
     from rngd_pipeline.level3_judge import run_and_judge
 
     from rngd_pipeline import registry
+    targets = registry.load_judgment_targets()
     # 최종 출력과 함께 층 안의 중간 출력 8곳도 판정한다 (2차 자체 점검 F-27). 하나라도 실패하면 모듈 실패.
-    stage_targets = [t for t, info in registry.load_judgment_targets().items()          # 레지스트리 순서 = 계산 순서
+    stage_targets = [t for t, info in targets.items()          # 레지스트리 순서 = 계산 순서
                      if info["kernel_bin"] == "pilot_golden_block_dim4096f" and t != "block_dim4096f"]
     results, elapsed, output = run_and_judge("pilot_golden_block_dim4096f", ["block_dim4096f", *stage_targets],
-                                             timeout=600)
+                                             timeout=900)
+    if output == "TIMEOUT":
+        return {"error": "TIMEOUT (900s)", "profile": "sim_full", "all_passed": False, "pass_count": 0, "total": 2}
     j = results["block_dim4096f"]
-    stages = [{"target": t, "module": registry.load_judgment_targets()[t]["module"], "passed": results[t].passed,
+    stages = [{"target": t, "module": targets[t]["module"], "passed": results[t].passed,
                "rel_err_pct": results[t].rel_err_pct, "max_diff": results[t].max_diff,
                "n_compared": results[t].n_compared,
-               "judgment": results[t].reason + (" — 중간 출력 기준 데이터가 없습니다. kernels/tools/gen_dim4096f_stages.py로 "
+               "judgment": results[t].reason + (" — 중간 출력 기준 데이터가 없습니다. kernels/tools/gen_dim4096f_data.py로 "
                                                 "만든 뒤 체크섬 목록을 갱신하세요" if "기대값 0개" in results[t].reason else "")}
               for t in stage_targets]
     stages_ok = all(s["passed"] for s in stages)
-    if output == "TIMEOUT":
-        return {"error": "TIMEOUT (600s)", "profile": "sim_full", "all_passed": False, "pass_count": 0, "total": 1}
 
-    def num(pattern, cast=float, default=-1):
-        m = re.search(pattern, output)
+    def num(text, pattern, cast=float, default=-1):
+        m = re.search(pattern, text)
         return cast(m.group(1)) if m else default
 
-    samples = [
-        {"idx": int(m.group(1)), "expected": float(m.group(2)),
-         "actual": float(m.group(3)), "diff": float(m.group(4))}
-        for m in re.finditer(r"\[(\d+)\] exp=([\-\d.]+) act=([\-\d.]+) diff=([\d.]+)", output)
-    ]
+    def samples(text):
+        return [{"idx": int(m.group(1)), "expected": float(m.group(2)), "actual": float(m.group(3)), "diff": float(m.group(4))}
+                for m in re.finditer(r"\[(\d+)\] exp=([\-\d.]+) act=([\-\d.]+) diff=([\d.]+)", text)]
+
+    def exec_lines(text):
+        return "\n".join(l for l in text.splitlines() if l.startswith("RNGD_EXEC "))
+
     scale_info = {
         "max_diff": j.max_diff if j.max_diff is not None else -1,
         "rel_err_pct": j.rel_err_pct if j.rel_err_pct is not None else -1,
         "ref_max": j.ref_max,
         "n_compared": j.n_compared,
-        "gemm_count": num(r"총 GEMM: (\d+)회", int, 0),
-        "elapsed_s": num(r"elapsed: ([\d.]+)s", float, 0) or elapsed,
-        "samples": samples,
-        "features": {"rope": True, "causal_mask": True, "k_tiling": "K=256", "m_kernel": "M=16"},
+        "gemm_count": num(output, r"총 GEMM: (\d+)회", int, 0),
+        "kernel_launches": num(output, r"총 커널 실행: (\d+)회", int, 0),
+        "elapsed_s": num(output, r"elapsed: ([\d.]+)s", float, 0) or elapsed,
+        "samples": samples(output),
+        "features": {"rope": True, "causal_mask": True, "k_tiling": "K=1024", "m_kernel": "M=16"},
     }
     passed = j.passed and stages_ok
     failed_stages = [s["module"].split("· ")[-1] for s in stages if not s["passed"]]
+    block = {
+        "target": "block_dim4096f",
+        "target_passed": j.passed,
+        "module": "Full Decoder Layer (dim=4096)",
+        "fusion": "FULL_DECODER",
+        "e2e_bin": "pilot_golden_block_dim4096f",
+        "passed": passed,
+        "status": "PASS" if passed else "FAIL",
+        "max_diff": scale_info["max_diff"],
+        "rel_err_pct": j.rel_err_pct,
+        "pytorch_shape": [1, 8, 4096],
+        "detail": (f"GEMM {scale_info['gemm_count']}회·커널 실행 {scale_info['kernel_launches']}회, RoPE+CausalMask, "
+                   f"전체 {j.n_compared or 0}개 원소 비교, "
+                   f"중간 출력 {len(stages)}곳 {'모두 통과' if stages_ok else '실패: ' + ', '.join(failed_stages)}"),
+        "judgment": j.reason + ("" if stages_ok else f" / 중간 출력 실패 {len(failed_stages)}곳: {', '.join(failed_stages)}"),
+        "stages": stages,
+        "criterion": {"family": j.family, "rel_tol": j.rel_tol, "ref_floor": j.ref_floor},
+        "integrity": j.integrity,
+        "test_data": _test_data("block_dim4096f"),
+        "elapsed_s": scale_info["elapsed_s"],
+        "data_injected": False,
+        "exec_log": exec_lines(output),
+    }
+
+    # Attention 패턴 단위 (v0.10.0): 입력을 기준값에서 가져와 Attention만 실행
+    ar, a_elapsed, a_out = run_and_judge("pilot_golden_attn_dim4096", ["attn_dim4096", "attn_dim4096_core"], timeout=600)
+    aj, ac = ar["attn_dim4096"], ar["attn_dim4096_core"]
+    a_pass = aj.passed and ac.passed
+    a_gemm = num(a_out, r"총 GEMM: (\d+)회", int, 0)
+    a_launch = num(a_out, r"총 커널 실행: (\d+)회", int, 0)
+    attn = {
+        "target": "attn_dim4096",
+        "target_passed": aj.passed,
+        "module": "Attention 패턴 (dim=4096)",
+        "fusion": "ATTENTION",
+        "e2e_bin": "pilot_golden_attn_dim4096",
+        "passed": a_pass,
+        "status": "PASS" if a_pass else "FAIL",
+        "max_diff": aj.max_diff if aj.max_diff is not None else -1,
+        "rel_err_pct": aj.rel_err_pct,
+        "pytorch_shape": [1, 8, 4096],
+        "detail": (f"QKV 프로젝션→RoPE→QKᵀ→마스크→Softmax→가중합→출력 프로젝션, GEMM {a_gemm}회·"
+                   f"커널 실행 {a_launch}회, 전체 {aj.n_compared or 0}개 원소 비교"),
+        "judgment": aj.reason + ("" if ac.passed else f" / 출력 프로젝션 전 실패: {ac.reason}"),
+        "stages": [{"target": "attn_dim4096_core", "module": targets["attn_dim4096_core"]["module"], "passed": ac.passed,
+                    "rel_err_pct": ac.rel_err_pct, "max_diff": ac.max_diff, "n_compared": ac.n_compared,
+                    "judgment": ac.reason}],
+        "criterion": {"family": aj.family, "rel_tol": aj.rel_tol, "ref_floor": aj.ref_floor},
+        "integrity": aj.integrity,
+        "test_data": _test_data("attn_dim4096"),
+        "elapsed_s": num(a_out, r"elapsed: ([\d.]+)s", float, 0) or a_elapsed,
+        "data_injected": False,
+        "exec_log": exec_lines(a_out),
+    }
+    checks = [block, attn]
     return {
         "profile": "sim_full",
         "profile_desc": "Llama-3.1 8B 실스케일 (dim=4096, RoPE+CausalMask)",
-        "all_passed": passed,
-        "pass_count": 1 if passed else 0,   # 실규모는 Full Decoder Layer 모듈 하나를 검증
-        "total": 1,
+        "all_passed": all(c["passed"] for c in checks),
+        "pass_count": sum(1 for c in checks if c["passed"]),
+        "total": len(checks),   # Full Decoder Layer, Attention 패턴
         "scale_info": scale_info,
-        "checks": [{
-            "module": "Full Decoder Layer (dim=4096)",
-            "fusion": "FULL_DECODER",
-            "e2e_bin": "pilot_golden_block_dim4096f",
-            "passed": passed,
-            "status": j.status,
-            "max_diff": scale_info["max_diff"],
-            "rel_err_pct": j.rel_err_pct,
-            "pytorch_shape": [1, 8, 4096],
-            "detail": (f"GEMM {scale_info['gemm_count']}회, RoPE+CausalMask, 전체 {j.n_compared or 0}개 원소 비교, "
-                       f"중간 출력 {len(stages)}곳 {'모두 통과' if stages_ok else '실패: ' + ', '.join(failed_stages)}"),
-            "judgment": j.reason + ("" if stages_ok else f" / 중간 출력 실패 {len(failed_stages)}곳: {', '.join(failed_stages)}"),
-            "stages": stages,
-            "criterion": {"family": j.family, "rel_tol": j.rel_tol, "ref_floor": j.ref_floor},
-            "integrity": j.integrity,
-            "test_data": _test_data("block_dim4096f"),
-            "elapsed_s": scale_info["elapsed_s"],
-            "data_injected": False,
-        }],
-        "elapsed_s": scale_info["elapsed_s"],
+        "checks": checks,
+        "elapsed_s": round(scale_info["elapsed_s"] + attn["elapsed_s"], 2),
     }
 
 
@@ -218,7 +275,7 @@ def run_level3(scale: str = DEFAULT_SCALE) -> dict:
              "detail": r.detail, "elapsed_s": r.elapsed_s, "data_injected": r.data_injected,
              "rel_err_pct": r.rel_err_pct, "judgment": r.judgment, "status": r.status,
              "data_source": r.data_source, "criterion": r.criterion, "integrity": r.integrity,
-             "n_compared": r.n_compared, "test_data": r.test_data}
+             "n_compared": r.n_compared, "test_data": r.test_data, "exec_log": r.exec_log}
             for r in report.module_results
         ],
         "all_passed": report.all_passed,
@@ -227,6 +284,30 @@ def run_level3(scale: str = DEFAULT_SCALE) -> dict:
         "total": len(report.module_results),
         "elapsed_s": report.total_elapsed_s,
     }
+
+
+def attach_exec_trace(level3: dict, rngd_ops: list[str] | None) -> None:
+    """Level 3 모듈마다 실행 기록을 IR 표시와 대조해 붙인다 (v0.10.0, exec_trace).
+
+    실행 기록이 필수인 커널(exec_trace.EXEC_TRACE_REQUIRED)은 기록이 없거나 어긋나면 그 모듈을 실패로 바꾼다.
+    """
+    from rngd_pipeline import exec_trace
+    checks = level3.get("checks") or []
+    for c in checks:
+        log = c.pop("exec_log", "") or ""
+        if c.get("e2e_bin") in (None, "N/A"):
+            continue
+        ev = exec_trace.evaluate(c["e2e_bin"], log, rngd_ops)
+        c["exec_trace"] = ev
+        if ev["required"] and ev["status"] != "ok" and c.get("status") == "PASS":
+            c["passed"], c["status"] = False, "FAIL"
+            c["judgment"] = f"{c.get('judgment') or ''} / 실행 위치 대조 실패: {ev['reason']}"
+    if checks:
+        level3["pass_count"] = sum(1 for c in checks if c.get("status") == "PASS")
+        level3["all_passed"] = all(c.get("status") == "PASS" for c in checks)
+    if level3.get("profile") == "sim_full":
+        # 패턴별 NPU 검증 (성능지표 항목 4의 근거, v0.10.0)
+        level3["pattern_verification"] = exec_trace.pattern_verification(checks, rngd_ops)
 
 
 # ── 스냅샷 비교 (선택) ─────────────────────────────────────────────
@@ -260,18 +341,12 @@ def _snapshot_comparison() -> dict | None:
 def _ir_detail(scale: str):
     """IR 미리보기, rngd.* 연산 목록, 마커 상세. 실패하면 (None, None)."""
     try:
-        import torch
         from torch_mlir.ir import Context, Module
         from rngd_pipeline.e2e_pipeline import insert_optimization_markers, mark_remaining, rewrite_to_rngd
-        from rngd_pipeline.models import LlamaDecoderLayer
 
-        torch.manual_seed(42)
         sd = _scale(scale)
-        # Level 1-2 검증(run_level12)과 같은 모델 구성: 화면에 보이는 IR이 검증한 IR과 같아야 함
-        model = LlamaDecoderLayer(sd["dim"], sd["hidden"], sd["n_heads"], sd["n_kv_heads"],
-                                  sd["head_dim"], sd["seq"], always_repeat_kv=True)
-        model.eval()
-        x = torch.randn(1, sd["seq"], sd["dim"])
+        # Level 1-2 검증(run_level12)과 같은 모델: 화면에 보이는 IR이 검증한 IR과 같아야 함
+        model, x = build_base_model(scale)
         compiled = _compile_linalg(model, x)
         print(f"[all_verify] IR compile done for scale={scale}, dim={sd['dim']}")
 
@@ -409,6 +484,7 @@ def run_all(scale: str = DEFAULT_SCALE) -> dict:
     level12 = run_level12(scale)
     level3 = run_level3(scale)
     ir_data, marker_details = _ir_detail(scale)
+    attach_exec_trace(level3, (ir_data or {}).get("rngd_ops"))
 
     result = {
         "level12": level12,

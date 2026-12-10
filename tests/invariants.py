@@ -128,7 +128,7 @@ def main() -> int:
 
     print("5. 기준 데이터 체크섬 (F-18, M-07·M-08 회귀)")
     for t, info in sorted(targets.items()):
-        if info["data_globs"] and info["kernel_bin"] != "pilot_golden_block_dim4096f":   # 실규모 데이터는 저장소에 없음
+        if info["data_globs"] and info["data_globs"] != ["block_dim4096f_*.bin"]:   # 실규모 데이터(운영판)는 저장소에 없음
             r = data_integrity.verify(info["data_globs"])
             check(r["ok"], f"{t}: {r['reason']}")
     r = data_integrity.verify(targets["block_dim4096f"]["data_globs"])
@@ -179,6 +179,60 @@ def main() -> int:
     finally:
         for k, v in saved.items():
             os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+    print("8. 실행 위치 대조 (v0.10.0): IR 표시와 검증 커널의 실제 실행 위치가 다르면 실패")
+    from rngd_pipeline import exec_trace as et
+    ir = [
+        '%1 = "rngd.elementwise"(%0) {op = "pow2", rngd.fusion = "[rmsnorm_0]"} : (t) -> t',
+        '%2 = "rngd.reduce"(%1) {op = "sum", rngd.exec = "cpu_fallback", rngd.exec_reason = "simulator-unsupported", rngd.fusion = "[rmsnorm_0]"} : (t) -> t',
+        '%3 = "rngd.transpose"(%2) {perm = "[1, 0]", rngd.fusion = "[attention_0]"} : (t) -> t',
+        '%4 = "rngd.batch_gemm"(%3, %3) {rngd.fusion = "[attention_0]"} : (t, t) -> t',
+    ]
+    ops = et.parse_ir_ops(ir)
+
+    def rec(ops_, expect, place, kernel="k", launches=1):
+        return "RNGD_EXEC " + json.dumps({"ops": ops_, "expect": expect, "place": place, "kernel": kernel,
+                                          "launches": launches, "note": ""})
+
+    good = "\n".join([rec([0], "elementwise.pow2", "npu"), rec([1], "reduce.sum", "cpu_fallback"),
+                      rec([2], "transpose", "layout"), rec([3], "batch_gemm", "npu")])
+    r = et.check(ops, et.parse_records(good))
+    check(r.ok and r.summary["npu"] == 2 and r.summary["layout"] == 1, "표시대로 실행한 기록은 통과", str(r.issues))
+    cases = {
+        "NPU 표시 연산을 CPU에서 실행하면 실패": good.replace('"batch_gemm", "place": "npu"', '"batch_gemm", "place": "cpu"'),
+        "NPU 표시 연산을 CPU 대체로 실행하면 실패": good.replace('"elementwise.pow2", "place": "npu"', '"elementwise.pow2", "place": "cpu_fallback"'),
+        "CPU 대체 표시 연산을 NPU에서 실행하면 실패 (표시를 고쳐야 함)": good.replace('"reduce.sum", "place": "cpu_fallback"', '"reduce.sum", "place": "npu"'),
+        "계산 연산을 데이터 배치로 처리하면 실패": good.replace('"batch_gemm", "place": "npu"', '"batch_gemm", "place": "layout"'),
+        "기록이 빠진 연산이 있으면 실패": "\n".join(good.splitlines()[:3]),
+        "기록의 연산 종류가 IR과 다르면 실패 (번호 어긋남)": good.replace('"ops": [0], "expect": "elementwise.pow2"', '"ops": [0], "expect": "elementwise.exp"'),
+        "IR에 없는 번호를 기록하면 실패": good + "\n" + rec([9], "gemm", "npu"),
+        "형식이 틀린 기록은 실패": good + "\nRNGD_EXEC {not json}",
+    }
+    for name, log in cases.items():
+        check(not et.check(ops, et.parse_records(log)).ok, name)
+    r = et.check(ops, et.parse_records(good + "\n" + rec([0], "elementwise.pow2", "npu")), scope="attention_0")
+    check(not r.ok and any("범위" in i for i in r.issues), "대조 범위 밖의 연산을 기록하면 실패")
+    check(et.check(ops, et.parse_records("\n".join(good.splitlines()[2:])), scope="attention_0").ok,
+          "Attention 범위만 기록한 패턴 커널은 그 범위로 대조")
+    saved_req = dict(et.EXEC_TRACE_REQUIRED)
+    try:
+        et.EXEC_TRACE_REQUIRED["probe_bin"] = "*"
+        check(et.evaluate("probe_bin", "", ir)["status"] == "fail", "실행 기록이 필수인 커널이 기록을 내지 않으면 실패")
+    finally:
+        et.EXEC_TRACE_REQUIRED.clear()
+        et.EXEC_TRACE_REQUIRED.update(saved_req)
+    check(et.evaluate("other_bin", "", ir)["status"] == "none", "필수가 아닌 커널의 기록 없음은 「기록 없음」으로 표시")
+
+    CPU_FALLBACK_OPS = et.CPU_FALLBACK_OPS
+    check(isinstance(CPU_FALLBACK_OPS, dict) and all(v in et.FALLBACK_REASONS for v in CPU_FALLBACK_OPS.values()),
+          "CPU 대체 표시 연산마다 사유 코드가 있고, 코드표에 설명이 있음 (rngd.exec_reason)")
+    check(all(re.fullmatch(r"[a-z0-9-]+", k) for k in et.FALLBACK_REASONS), "사유 코드는 IR에 그대로 찍히는 ASCII")
+    cargo = (ROOT / "kernels" / "Cargo.toml").read_text(encoding="utf-8")
+    for bin_name in et.EXEC_TRACE_REQUIRED:
+        m = re.search(r'name = "' + re.escape(bin_name) + r'"\s*\npath = "([^"]+)"', cargo)
+        src = (ROOT / "kernels" / m.group(1)).read_text(encoding="utf-8") if m else ""
+        check("report_exec(" in src or "llama_npu::" in src,
+              f"실행 기록 필수 커널 {bin_name}이 실행 기록을 남기는 함수(report_exec, llama_npu)를 씀")
 
     print(f"\n{'불변식 모두 만족' if not FAILS else f'위반 {len(FAILS)}건: {FAILS}'}")
     return 1 if FAILS else 0

@@ -2566,8 +2566,8 @@ FUSION_KERNEL_HINTS = {
     "RELU": "fused_relu",
 }
 
-# 연동 중인 시뮬레이터 버전(furiosa-opt 0.10)에서 커널로 실행하지 않고 CPU에서 대체 처리하는 연산
-CPU_FALLBACK_OPS = {"rngd.reduce"}
+# CPU 대체로 표시하는 연산과 그 사유는 실행 위치 규칙과 함께 exec_trace 한 곳에서 관리한다 (v0.10.0).
+from .exec_trace import CPU_FALLBACK_OPS  # noqa: E402
 
 
 def insert_optimization_markers(module: Module, groups: Optional[list] = None) -> list:
@@ -2576,6 +2576,7 @@ def insert_optimization_markers(module: Module, groups: Optional[list] = None) -
     - rngd.fusion       : 연산이 속한 복합 패턴 그룹 (예: "[rmsnorm_0]", "[attention_0, softmax_0]")
     - rngd.kernel_hint  : 그 그룹을 대체할 수 있는 특화 커널 후보 (예: "[fused_rmsnorm]")
     - rngd.exec         : 현재 실행 위치가 NPU가 아닌 연산 표시 ("cpu_fallback")
+    - rngd.exec_reason  : CPU 대체 사유 (v0.10.0)
 
     속성 이름에 rngd. 접두사를 붙인 보조 정보이며, 지워도 연산의 의미는 바뀌지 않는다.
     데이터 흐름 노드(DfNode.idx)는 extract_dataflow와 같은 순서로 rngd.* 연산을 센 번호이므로,
@@ -2623,6 +2624,7 @@ def insert_optimization_markers(module: Module, groups: Optional[list] = None) -
             op.attributes["rngd.kernel_hint"] = StringAttr.get(fmt([h for _, h in members]), context=ctx)
         if str(op.name) in CPU_FALLBACK_OPS:
             op.attributes["rngd.exec"] = StringAttr.get("cpu_fallback", context=ctx)
+            op.attributes["rngd.exec_reason"] = StringAttr.get(CPU_FALLBACK_OPS[str(op.name)], context=ctx)
     return groups
 
 

@@ -32,10 +32,10 @@ docker --version
 아래 한 줄로 이미지를 받고 체험 서버를 실행합니다. 처음에는 이미지(약 380MB)를 내려받느라 1~3분 정도 걸립니다.
 
 ```bash
-docker run --rm -p 127.0.0.1:8100:8100 ghcr.io/soadri/ai-model-ir-pipeline:0.9
+docker run --rm -p 127.0.0.1:8100:8100 ghcr.io/soadri/ai-model-ir-pipeline:0.10
 ```
 
-전에 같은 태그의 이미지를 받은 적이 있으면, 먼저 `docker pull ghcr.io/soadri/ai-model-ir-pipeline:0.9`로 새로 받으세요.
+전에 같은 태그의 이미지를 받은 적이 있으면, 먼저 `docker pull ghcr.io/soadri/ai-model-ir-pipeline:0.10`로 새로 받으세요.
 
 > MINOR까지 적은 태그(예: `0.9`)는 같은 계열의 **최신 오류 수정 버전**을 가리킵니다. 지금 어떤 버전인지는 [소개 페이지](https://soadri.github.io/ai-model-ir-pipeline/)나 [Release](https://github.com/soadri/ai-model-ir-pipeline/releases)에서, 실행 중인 버전은 대시보드 오른쪽 위에서 확인할 수 있습니다.
 
@@ -113,6 +113,7 @@ Level 3는 연산 결과의 정합성을 확인하는 단계이며, 실제 NPU�
 - 통과 조건: `max_diff / max(ref_max, 분모 하한) ≤ 상대 허용 오차`. 분모 하한은 기대값이 0에 가까울 때만 작용합니다. 절대 오차와 상대 오차 중 하나만 만족하면 통과하는 방식은 쓰지 않습니다.
 - 커널을 실행하기 전에 기준 데이터(입력, 가중치, 기대값)를 체크섬 목록(`kernels/data/SHA256SUMS`)과 대조하며, 하나라도 다르면 실패입니다.
 - 측정값을 읽지 못하거나, 비교한 원소 수가 맞지 않거나, NaN·Inf가 있으면 실패입니다.
+- 실행 위치 대조(v0.10.0): 커널은 NPU 특화 IR 연산마다 실행 위치(NPU, 적재 시 배치, CPU 대체)를 기록하고, 파이프라인이 IR 표시와 대조합니다. 실행 기록이 필수인 커널(실규모 Decoder Layer·Attention 패턴)은 기록이 빠지거나 IR이 NPU로 표시한 연산을 CPU에서 계산하면 실패입니다. 결과 화면의 모듈마다 「실행 위치」가 표시됩니다.
 - 커널이 없어 시험하지 못한 모듈·레이어는 통과로 세지 않습니다. 사용자 모델은 모든 레이어를 시험해 통과하면 「전체 통과」, 시험하지 못한 레이어가 있으면 「부분 검증」으로 표시합니다.
 
 <!-- tolerance-table: tests/invariants.py가 레지스트리 값과 대조합니다 -->
@@ -131,7 +132,7 @@ Level 3는 연산 결과의 정합성을 확인하는 단계이며, 실제 NPU�
 웹 화면 없이 바로 결과만 볼 수도 있습니다.
 
 ```bash
-docker run --rm ghcr.io/soadri/ai-model-ir-pipeline:0.9 python -m server.cli verify --scale sim_mid
+docker run --rm ghcr.io/soadri/ai-model-ir-pipeline:0.10 python -m server.cli verify --scale sim_mid
 ```
 
 직접 작성한 모델 파일을 분석하려면 파일을 컨테이너에 연결합니다.
@@ -139,13 +140,13 @@ docker run --rm ghcr.io/soadri/ai-model-ir-pipeline:0.9 python -m server.cli ver
 ```bash
 # macOS, Linux
 docker run --rm -v "$PWD/my_model.py:/tmp/model.py:ro" \
-  ghcr.io/soadri/ai-model-ir-pipeline:0.9 python -m server.cli convert /tmp/model.py
+  ghcr.io/soadri/ai-model-ir-pipeline:0.10 python -m server.cli convert /tmp/model.py
 ```
 
 ```powershell
 # Windows PowerShell (줄바꿈 기호가 백틱 `)
 docker run --rm -v "${PWD}\my_model.py:/tmp/model.py:ro" `
-  ghcr.io/soadri/ai-model-ir-pipeline:0.9 python -m server.cli convert /tmp/model.py
+  ghcr.io/soadri/ai-model-ir-pipeline:0.10 python -m server.cli convert /tmp/model.py
 ```
 
 <br>

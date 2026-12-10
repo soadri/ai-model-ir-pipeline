@@ -2,8 +2,8 @@
 
 | 항목 | 내용 |
 |:--|:--|
-| 명세 버전 | 0.5 |
-| 기준 구현 | 파이프라인 v0.9.0 (`rngd_pipeline/e2e_pipeline.py`의 `rewrite_to_rngd`, `insert_optimization_markers`) |
+| 명세 버전 | 0.6 |
+| 기준 구현 | 파이프라인 v0.10.0 (`rngd_pipeline/e2e_pipeline.py`의 `rewrite_to_rngd`, `insert_optimization_markers`) |
 | 참조 해석기 | `rngd_pipeline/rngd_interp.py` — 이 명세대로 NPU 특화 IR을 실행 (Level 2.5) |
 | 변환 규칙 | `registry/rngd_registry.sql` (26개 항목) |
 | 작성 | 한국전자기술연구원(KETI) |
@@ -119,7 +119,7 @@ PyTorch 모델 ──torch-mlir──▶ 표준 IR (linalg, arith, math, tensor)
 | `op` | `sum` (본문이 `arith.addf`), `max` (본문이 `arith.maximumf` 또는 `arith.maxf`) |
 | 결과 shape | 축소한 축의 크기가 1로 남습니다(축을 없애지 않음). |
 | 축소 축 | 현재 속성으로 기록하지 않습니다. 입력과 출력 shape을 비교해 크기가 1로 줄어든 축으로 해석합니다(9절 한계 참고). |
-| 실행 | 연동 중인 시뮬레이터 버전에서는 CPU 대체 처리합니다. |
+| 실행 | NPU에서 실행합니다(행 단위 축소 커널, v0.10.0). v0.9.2까지는 CPU 대체로 표시했습니다(5절). |
 
 ```mlir
 %22 = "rngd.reduce"(%19) {op = "sum"} : (tensor<1x8x64xf32>) -> tensor<1x8x1xf32>
@@ -177,7 +177,8 @@ NPU 특화 IR 변환과 복합 패턴 식별이 끝난 뒤, 식별 결과와 실
 |:--|:--|:--|
 | `rngd.fusion` | 연산이 속한 복합 연산 패턴 그룹. 여러 그룹에 겹쳐 속하면 모두 적습니다. | `"[rmsnorm_0]"`, `"[softmax_0, attention_0]"` |
 | `rngd.kernel_hint` | 그 그룹을 하나로 대체할 수 있는 특화 커널 후보. `rngd.fusion`과 같은 순서입니다. | `"[fused_rmsnorm]"` |
-| `rngd.exec` | 현재 실행 위치가 NPU가 아님을 표시합니다. | `"cpu_fallback"` |
+| `rngd.exec` | 실행 위치가 NPU가 아님(CPU 대체)을 표시합니다. 표시가 없으면 NPU입니다. | `"cpu_fallback"` |
+| `rngd.exec_reason` | CPU 대체 사유 코드 (v0.10.0). `rngd.exec`와 함께만 붙습니다. | `"simulator-unsupported"` |
 
 그룹 이름은 패턴 종류(소문자)와 같은 종류 안에서의 순번으로 만듭니다. 패턴 종류와 커널 후보의 대응은 다음과 같습니다.
 
@@ -196,14 +197,16 @@ NPU 특화 IR 변환과 복합 패턴 식별이 끝난 뒤, 식별 결과와 실
 | FFN (ReGLU) | `fused_reglu_ffn` | gate·up 프로젝션, ReLU, 곱, down 프로젝션 (PaLM 등) |
 | FFN (ReLU) | `fused_relu_ffn` | up 프로젝션, ReLU, down 프로젝션 |
 
-`rngd.exec = "cpu_fallback"`은 연동 중인 시뮬레이터 버전(furiosa-opt 0.10)에서 커널로 실행하지 않고 CPU에서 대체 처리하는 연산(현재 `rngd.reduce`)에 붙습니다.
+`rngd.exec = "cpu_fallback"`은 시뮬레이터나 vISA가 실행할 수 없는 연산에만 붙이며, 사유 코드(`rngd.exec_reason`)를 함께 붙입니다. 사유 코드와 설명은 `rngd_pipeline/exec_trace.py`의 `FALLBACK_REASONS`에, 사유를 확인하는 시험은 `kernels/src/probe_sim.rs`에 있습니다. v0.10.0 기준으로 CPU 대체로 표시하는 연산은 없습니다. v0.9.2까지는 `rngd.reduce`를 「시뮬레이터가 독립 Reduce를 처리하지 않음」으로 표시했으나, furiosa-opt 0.10 기능 시뮬레이터에서 행 단위 합·최댓값이 실행됨을 확인해(2026. 12. 10.) NPU 실행으로 바꿨습니다.
 
 ```mlir
-// RMSNorm 안의 축소: 특화 커널 후보이면서 현재는 CPU 대체 처리
-%22 = "rngd.reduce"(%19) {op = "sum", rngd.exec = "cpu_fallback", rngd.fusion = "[rmsnorm_0]", rngd.kernel_hint = "[fused_rmsnorm]"} : (tensor<1x8x64xf32>) -> tensor<1x8x1xf32>
-// Softmax와 Attention 두 패턴에 겹쳐 속한 연산
-%76 = "rngd.reduce"(%71) {op = "max", rngd.exec = "cpu_fallback", rngd.fusion = "[softmax_0, attention_0]", rngd.kernel_hint = "[fused_softmax, fused_attention]"} : (tensor<1x8x8x8xf32>) -> tensor<1x8x8x1xf32>
+// 표시 형식 (CPU 대체로 표시할 경우)
+%22 = "rngd.reduce"(%19) {op = "sum", rngd.exec = "cpu_fallback", rngd.exec_reason = "simulator-unsupported", rngd.fusion = "[rmsnorm_0]", rngd.kernel_hint = "[fused_rmsnorm]"} : (tensor<1x8x64xf32>) -> tensor<1x8x1xf32>
+// Softmax와 Attention 두 패턴에 겹쳐 속한 연산 (NPU 실행, 표시 없음)
+%76 = "rngd.reduce"(%71) {op = "max", rngd.fusion = "[softmax_0, attention_0]", rngd.kernel_hint = "[fused_softmax, fused_attention]"} : (tensor<1x8x8x8xf32>) -> tensor<1x8x8x1xf32>
 ```
+
+**실행 위치 대조 (v0.10.0).** 표시만으로는 검증 커널이 그 연산을 실제로 어디서 실행했는지 알 수 없습니다. 그래서 검증 커널은 연산마다 실행 위치를 한 줄씩 기록하고(`RNGD_EXEC {"ops":[번호], "expect":"elementwise.pow2", "place":"npu", ...}`), 파이프라인이 이 기록을 IR 표시와 대조합니다. 연산 번호는 `rngd.*` 연산이 나타나는 순서이며, 기록의 `expect`(연산 종류와 `op`)가 IR과 달라도 실패합니다. 실행 위치는 `npu`(vISA 커널로 실행), `layout`(값을 바꾸지 않는 transpose·broadcast를 다음 커널에 적재할 때 처리), `cpu_fallback`(CPU 대체 표시 연산), `cpu`(표시 없이 CPU 실행, 항상 위반) 중 하나입니다. 실행 기록이 필수인 커널(실규모 Decoder Layer, 실규모 Attention 패턴)은 기록이 빠지거나 표시와 다르면 Level 3가 실패합니다.
 
 마커는 현재 식별 결과를 표시만 하며, 실제로 특화 커널로 바꾸는 패스는 이후 단계에서 이 속성을 읽어 동작하게 합니다.
 

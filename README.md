@@ -98,8 +98,8 @@ Llama-3.1 8B의 Decoder Layer 한 개를 실제 모델 크기(dim 4096, hidden 1
 Docker만 있으면 됩니다. 이미지(내려받기 약 380MB)는 GitHub Container Registry에서 받습니다.
 
 ```bash
-docker pull ghcr.io/soadri/ai-model-ir-pipeline:0.9    # 전에 받은 이미지가 있으면 최신 오류 수정으로 갱신
-docker run --rm -p 127.0.0.1:8100:8100 ghcr.io/soadri/ai-model-ir-pipeline:0.9
+docker pull ghcr.io/soadri/ai-model-ir-pipeline:0.10    # 전에 받은 이미지가 있으면 최신 오류 수정으로 갱신
+docker run --rm -p 127.0.0.1:8100:8100 ghcr.io/soadri/ai-model-ir-pipeline:0.10
 ```
 
 > MINOR까지 적은 태그(예: `0.9`)는 같은 계열의 **최신 오류 수정 버전**을 가리킵니다. 지금 어떤 버전인지는 [소개 페이지](https://soadri.github.io/ai-model-ir-pipeline/)나 [Release](https://github.com/soadri/ai-model-ir-pipeline/releases)에서, 실행 중인 버전은 대시보드 오른쪽 위에서 확인할 수 있습니다. 전에 받은 이미지가 있으면 `docker pull`로 새로 받아야 최신 오류 수정이 반영됩니다.
@@ -110,11 +110,11 @@ docker run --rm -p 127.0.0.1:8100:8100 ghcr.io/soadri/ai-model-ir-pipeline:0.9
 
 ```bash
 # 기본 모델 변환과 3단계 검증
-docker run --rm ghcr.io/soadri/ai-model-ir-pipeline:0.9 python -m server.cli verify --scale sim_mid
+docker run --rm ghcr.io/soadri/ai-model-ir-pipeline:0.10 python -m server.cli verify --scale sim_mid
 
 # 직접 작성한 모델 파일 분석 (파일 안에 model, x 변수 정의)
 docker run --rm -v "$PWD/my_model.py:/tmp/model.py:ro" \
-  ghcr.io/soadri/ai-model-ir-pipeline:0.9 python -m server.cli convert /tmp/model.py
+  ghcr.io/soadri/ai-model-ir-pipeline:0.10 python -m server.cli convert /tmp/model.py
 ```
 
 실행 이력을 보존하려면 저장소의 [`docker-compose.yml`](docker-compose.yml)로 `docker compose up -d`를 실행하세요.
@@ -130,7 +130,7 @@ Windows 환경, 해볼 것, 결과 읽는 법, 문제 해결은 [체험 가이�
 배포된 이미지가 이 저장소의 공개 소스에서 GitHub Actions로 빌드됐는지 직접 확인할 수 있습니다.
 
 ```bash
-gh attestation verify oci://ghcr.io/soadri/ai-model-ir-pipeline:0.9 -R soadri/ai-model-ir-pipeline
+gh attestation verify oci://ghcr.io/soadri/ai-model-ir-pipeline:0.10 -R soadri/ai-model-ir-pipeline
 ```
 
 <br>
@@ -152,7 +152,7 @@ gh attestation verify oci://ghcr.io/soadri/ai-model-ir-pipeline:0.9 -R soadri/ai
 
 - 기본 모델 검증은 Llama 계열 Decoder Layer 구조로 진행합니다. 사용자 모델의 Level 3는 Linear, RMSNorm, SiLU, GELU, ReLU 레이어를 커널로 검증하며, 그 밖의 연산은 Level 1-2까지 확인합니다. 변환하지 못한 연산은 분석 결과에 그대로 표시됩니다.
 - Level 3는 변환된 IR 전체를 NPU에서 실행하는 단계가 아니라, 연산 종류별 NPU 커널이 대표 데이터에서 PyTorch와 같은 결과를 내는지 확인하는 단계입니다. 기본 모델은 고정된 커널 규모(gemm M=512·K=64·N=512 등)와 미리 만든 기준값을 쓰고, 사용자 모델의 Linear는 실제 가중치를 커널 규모에 맞춰 나눠 검증하며, 활성화 함수(SiLU·GELU·ReLU)는 입력 텐서의 앞 8개 값으로 검증합니다.
-- 독립된 reduce 연산은 NPU 특화 IR로 변환하지만 실행은 CPU 대체 처리로 표시합니다(`rngd.exec = "cpu_fallback"`). RMSNorm 커널 안의 축소는 Level 3에서 NPU 시뮬레이터로 검증합니다.
+- 실규모 검증(운영판)은 NPU 특화 IR 연산을 IR 표시대로 실행하며(계산은 NPU, 값을 바꾸지 않는 데이터 배치는 커널 적재 시 처리), 연산별 실행 위치를 IR 표시와 대조합니다(v0.10.0). 기본·중간 규모 커널은 아직 행렬 곱 외 일부 연산을 CPU에서 계산하며, 결과 화면에 「실행 위치: 기록 없음」으로 표시됩니다.
 - 그 밖의 한계는 [NPU 특화 IR 명세](docs/IR_SPEC.md#9-현재-한계)에 정리했습니다.
 - 표준 IR 변환은 특정 버전의 torch-mlir에 고정되어 있습니다. 최신 torch-mlir의 FX importer 경로로의 이전을 준비하고 있습니다([지원 버전 정책](docs/VERSIONING.md)).
 
