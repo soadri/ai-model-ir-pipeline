@@ -128,7 +128,7 @@ def main() -> int:
 
     print("5. 기준 데이터 체크섬 (F-18, M-07·M-08 회귀)")
     for t, info in sorted(targets.items()):
-        if info["data_globs"] and info["kernel_bin"] != "pilot_golden_block_dim4096f":   # 실규모 데이터는 저장소에 없음
+        if info["data_globs"] and info["data_globs"] != ["block_dim4096f_*.bin"]:   # 실규모 데이터(운영판)는 저장소에 없음
             r = data_integrity.verify(info["data_globs"])
             check(r["ok"], f"{t}: {r['reason']}")
     r = data_integrity.verify(targets["block_dim4096f"]["data_globs"])
@@ -231,7 +231,8 @@ def main() -> int:
     for bin_name in et.EXEC_TRACE_REQUIRED:
         m = re.search(r'name = "' + re.escape(bin_name) + r'"\s*\npath = "([^"]+)"', cargo)
         src = (ROOT / "kernels" / m.group(1)).read_text(encoding="utf-8") if m else ""
-        check("report_exec(" in src, f"실행 기록 필수 커널 {bin_name}의 소스에 report_exec가 있음")
+        check("report_exec(" in src or "llama_npu::" in src,
+              f"실행 기록 필수 커널 {bin_name}이 실행 기록을 남기는 함수(report_exec, llama_npu)를 씀")
 
     print(f"\n{'불변식 모두 만족' if not FAILS else f'위반 {len(FAILS)}건: {FAILS}'}")
     return 1 if FAILS else 0

@@ -4,6 +4,8 @@
 #![register_tool(furiosa_opt)]
 
 pub mod kernel;
+pub mod npu;
+pub mod llama_npu;
 
 /// 측정값 출력 (v0.8.0, 2차 자체 점검 F-06·F-10 조치)
 ///

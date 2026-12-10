@@ -72,6 +72,8 @@ class LlamaAttention(nn.Module):
         if self.causal:
             scores = scores + self.causal_mask[:S, :S]
         attn = torch.softmax(scores, dim=-1)
+        if getattr(self, "capture", None) is not None:    # 기준 데이터 생성용 (Softmax 출력은 모듈 경계가 아님)
+            self.capture["softmax"] = attn
         out = torch.matmul(attn, v)
         out = out.transpose(1, 2).contiguous().view(B, S, D)
         return self.o_proj(out)

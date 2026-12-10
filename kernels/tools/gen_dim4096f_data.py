@@ -11,14 +11,16 @@ v0.9.2까지 실규모 Level 3의 기준 데이터(입력·가중치·기대값)
 입력을 만들고, 그 모델에서 커널 입력과 기대값을 모두 만든다.
 
   만드는 파일 (접두사 block_dim4096f_)
-    x_t{t}.bin                     입력, m16 타일(16행 × 256열 bf16, 앞 8행 사용)
+    x.bin                          입력 [8, 4096] f32 (커널은 이 파일을 쓴다: RMSNorm은 f32로 계산)
+    x_t{t}.bin                     입력, m16 타일(16행 × 256열 bf16, 앞 8행 사용, v0.9.2 커널 호환)
     input_norm_p{p}.bin            RMSNorm 가중치 512개씩 (bf16)
     post_attn_norm_p{p}.bin
     {q,k,v,o}_proj_n{n}_t{t}.bin   Linear 가중치 [N 512 × K 256] 타일 (bf16, nn.Linear의 [out, in] 배치)
     ffn_{gate,up,down}_n{n}_t{t}.bin
     expected_t{t}.bin              최종 출력 m16 타일 (bf16, v0.9.2 커널 호환)
     expected.bin                   최종 출력 [8, 4096] f32
-    stage_{이름}.bin               중간 출력 [8, 열] f32 — normed1(Attention 입력), q, k, v, attn, o, gate, up, down
+    stage_{이름}.bin               중간 출력 f32 — normed1(RMSNorm #1), q, k, v, softmax([헤드, 8, 8]), attn, o,
+                                   h1(잔차 #1), normed2(RMSNorm #2), gate, silu, up, down
     provenance.json                생성 기록: 모델 구성, seed, 마스크, PyTorch 버전, 스크립트 SHA256, 파일별 SHA256
 
   기대값     PyTorch f32 모델의 출력(IR이 나타내는 계산 그대로). 중간 출력은 같은 실행에서 모듈 입출력을
@@ -43,7 +45,7 @@ sys.path.insert(0, str(ROOT))
 P = "block_dim4096f"
 GK, PN, M16 = 256, 512, 16
 SELF_CHECK_MAX = 0.02
-STAGES = ("normed1", "q", "k", "v", "attn", "o", "gate", "up", "down")
+STAGES = ("normed1", "q", "k", "v", "softmax", "attn", "o", "h1", "normed2", "gate", "silu", "up", "down")
 
 
 def to_bf16_bytes(a: np.ndarray) -> bytes:
@@ -99,8 +101,10 @@ def build(scale: str = "sim_full"):
     cap: dict[str, np.ndarray] = {}
     a = model.self_attn
     # 훅은 None을 돌려줘야 한다 (값을 돌려주면 모듈 출력이 바뀜): dict.__setitem__은 None을 돌려준다
+    a.capture = cap                                   # Softmax 출력 (models.LlamaAttention)
     hooks = [
         model.input_layernorm.register_forward_hook(lambda m, i, o: cap.__setitem__("normed1", o)),
+        model.post_attention_layernorm.register_forward_hook(lambda m, i, o: cap.__setitem__("normed2", o)),
         a.q_proj.register_forward_hook(lambda m, i, o: cap.__setitem__("q", o)),
         a.k_proj.register_forward_hook(lambda m, i, o: cap.__setitem__("k", o)),
         a.v_proj.register_forward_hook(lambda m, i, o: cap.__setitem__("v", o)),
@@ -114,7 +118,12 @@ def build(scale: str = "sim_full"):
         y = model(x)
     for h in hooks:
         h.remove()
-    stages = {k: v.detach().reshape(sd["seq"], -1).numpy().astype(np.float32) for k, v in cap.items()}
+    a.capture = None
+    with torch.no_grad():                             # 모델 안의 계산과 같은 PyTorch 연산으로
+        cap["h1"] = x + cap["o"]                      # x = x + self_attn(...)
+        cap["silu"] = torch.nn.functional.silu(cap["gate"])
+    stages = {k: v.detach().reshape(-1 if k == "softmax" else sd["seq"], sd["seq"] if k == "softmax" else -1)
+                 .numpy().astype(np.float32) for k, v in cap.items()}
     return model, sd, x[0].numpy().astype(np.float32), y[0].numpy().astype(np.float32), stages, torch.__version__
 
 
@@ -180,6 +189,7 @@ def main(argv=None) -> int:
 
     model, sd, x, y, stages, torch_ver = build()
     files: dict[str, bytes] = {}
+    files[f"{P}_x.bin"] = np.ascontiguousarray(x, "<f4").tobytes()
     for t, b in enumerate(m16_tiles(x)):
         files[f"{P}_x_t{t}.bin"] = b
     for name, mod in (("input_norm", model.input_layernorm), ("post_attn_norm", model.post_attention_layernorm)):

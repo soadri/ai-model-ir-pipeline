@@ -52,3 +52,9 @@ pub mod pilot_e2e_gelu_erf_kernel;
 pub mod custom_gelu_small_kernel;
 pub mod pilot_e2e_relu_kernel;
 pub mod custom_relu_small_kernel;
+// v0.10.0: IR 표시대로 NPU에서 실행하기 위한 커널 (확인 시험: src/probe_sim.rs)
+pub mod gemm_m16_k1024_kernel;
+pub mod negf_kernel;
+pub mod reduce_rows_sum_r8_a4096_kernel;
+pub mod reduce_rows_max_r256_a8_kernel;
+pub mod reduce_rows_sum_r256_a8_kernel;

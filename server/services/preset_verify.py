@@ -137,75 +137,119 @@ def _test_data(target: str) -> str:
 
 
 def _run_level3_full_scale() -> dict:
-    """sim_full: 실규모 Decoder Layer 커널 단일 실행 (판정은 다른 규모와 같은 경로)"""
+    """sim_full: 실규모 Decoder Layer 전체와 Attention 패턴을 각각 실행 (v0.10.0, 판정은 다른 규모와 같은 경로).
+
+    두 커널 모두 NPU 특화 IR 표시대로 실행하며(실행 기록 RNGD_EXEC), 실행 위치 대조는 run_all의
+    attach_exec_trace가 한다. 기준 데이터: kernels/tools/gen_dim4096f_data.py.
+    """
     from rngd_pipeline.level3_judge import run_and_judge
 
     from rngd_pipeline import registry
+    targets = registry.load_judgment_targets()
     # 최종 출력과 함께 층 안의 중간 출력 8곳도 판정한다 (2차 자체 점검 F-27). 하나라도 실패하면 모듈 실패.
-    stage_targets = [t for t, info in registry.load_judgment_targets().items()          # 레지스트리 순서 = 계산 순서
+    stage_targets = [t for t, info in targets.items()          # 레지스트리 순서 = 계산 순서
                      if info["kernel_bin"] == "pilot_golden_block_dim4096f" and t != "block_dim4096f"]
     results, elapsed, output = run_and_judge("pilot_golden_block_dim4096f", ["block_dim4096f", *stage_targets],
-                                             timeout=600)
+                                             timeout=900)
+    if output == "TIMEOUT":
+        return {"error": "TIMEOUT (900s)", "profile": "sim_full", "all_passed": False, "pass_count": 0, "total": 2}
     j = results["block_dim4096f"]
-    stages = [{"target": t, "module": registry.load_judgment_targets()[t]["module"], "passed": results[t].passed,
+    stages = [{"target": t, "module": targets[t]["module"], "passed": results[t].passed,
                "rel_err_pct": results[t].rel_err_pct, "max_diff": results[t].max_diff,
                "n_compared": results[t].n_compared,
-               "judgment": results[t].reason + (" — 중간 출력 기준 데이터가 없습니다. kernels/tools/gen_dim4096f_stages.py로 "
+               "judgment": results[t].reason + (" — 중간 출력 기준 데이터가 없습니다. kernels/tools/gen_dim4096f_data.py로 "
                                                 "만든 뒤 체크섬 목록을 갱신하세요" if "기대값 0개" in results[t].reason else "")}
               for t in stage_targets]
     stages_ok = all(s["passed"] for s in stages)
-    if output == "TIMEOUT":
-        return {"error": "TIMEOUT (600s)", "profile": "sim_full", "all_passed": False, "pass_count": 0, "total": 1}
 
-    def num(pattern, cast=float, default=-1):
-        m = re.search(pattern, output)
+    def num(text, pattern, cast=float, default=-1):
+        m = re.search(pattern, text)
         return cast(m.group(1)) if m else default
 
-    samples = [
-        {"idx": int(m.group(1)), "expected": float(m.group(2)),
-         "actual": float(m.group(3)), "diff": float(m.group(4))}
-        for m in re.finditer(r"\[(\d+)\] exp=([\-\d.]+) act=([\-\d.]+) diff=([\d.]+)", output)
-    ]
+    def samples(text):
+        return [{"idx": int(m.group(1)), "expected": float(m.group(2)), "actual": float(m.group(3)), "diff": float(m.group(4))}
+                for m in re.finditer(r"\[(\d+)\] exp=([\-\d.]+) act=([\-\d.]+) diff=([\d.]+)", text)]
+
+    def exec_lines(text):
+        return "\n".join(l for l in text.splitlines() if l.startswith("RNGD_EXEC "))
+
     scale_info = {
         "max_diff": j.max_diff if j.max_diff is not None else -1,
         "rel_err_pct": j.rel_err_pct if j.rel_err_pct is not None else -1,
         "ref_max": j.ref_max,
         "n_compared": j.n_compared,
-        "gemm_count": num(r"총 GEMM: (\d+)회", int, 0),
-        "elapsed_s": num(r"elapsed: ([\d.]+)s", float, 0) or elapsed,
-        "samples": samples,
-        "features": {"rope": True, "causal_mask": True, "k_tiling": "K=256", "m_kernel": "M=16"},
+        "gemm_count": num(output, r"총 GEMM: (\d+)회", int, 0),
+        "kernel_launches": num(output, r"총 커널 실행: (\d+)회", int, 0),
+        "elapsed_s": num(output, r"elapsed: ([\d.]+)s", float, 0) or elapsed,
+        "samples": samples(output),
+        "features": {"rope": True, "causal_mask": True, "k_tiling": "K=1024", "m_kernel": "M=16"},
     }
     passed = j.passed and stages_ok
     failed_stages = [s["module"].split("· ")[-1] for s in stages if not s["passed"]]
+    block = {
+        "target": "block_dim4096f",
+        "target_passed": j.passed,
+        "module": "Full Decoder Layer (dim=4096)",
+        "fusion": "FULL_DECODER",
+        "e2e_bin": "pilot_golden_block_dim4096f",
+        "passed": passed,
+        "status": "PASS" if passed else "FAIL",
+        "max_diff": scale_info["max_diff"],
+        "rel_err_pct": j.rel_err_pct,
+        "pytorch_shape": [1, 8, 4096],
+        "detail": (f"GEMM {scale_info['gemm_count']}회·커널 실행 {scale_info['kernel_launches']}회, RoPE+CausalMask, "
+                   f"전체 {j.n_compared or 0}개 원소 비교, "
+                   f"중간 출력 {len(stages)}곳 {'모두 통과' if stages_ok else '실패: ' + ', '.join(failed_stages)}"),
+        "judgment": j.reason + ("" if stages_ok else f" / 중간 출력 실패 {len(failed_stages)}곳: {', '.join(failed_stages)}"),
+        "stages": stages,
+        "criterion": {"family": j.family, "rel_tol": j.rel_tol, "ref_floor": j.ref_floor},
+        "integrity": j.integrity,
+        "test_data": _test_data("block_dim4096f"),
+        "elapsed_s": scale_info["elapsed_s"],
+        "data_injected": False,
+        "exec_log": exec_lines(output),
+    }
+
+    # Attention 패턴 단위 (v0.10.0): 입력을 기준값에서 가져와 Attention만 실행
+    ar, a_elapsed, a_out = run_and_judge("pilot_golden_attn_dim4096", ["attn_dim4096", "attn_dim4096_core"], timeout=600)
+    aj, ac = ar["attn_dim4096"], ar["attn_dim4096_core"]
+    a_pass = aj.passed and ac.passed
+    a_gemm = num(a_out, r"총 GEMM: (\d+)회", int, 0)
+    a_launch = num(a_out, r"총 커널 실행: (\d+)회", int, 0)
+    attn = {
+        "target": "attn_dim4096",
+        "target_passed": aj.passed,
+        "module": "Attention 패턴 (dim=4096)",
+        "fusion": "ATTENTION",
+        "e2e_bin": "pilot_golden_attn_dim4096",
+        "passed": a_pass,
+        "status": "PASS" if a_pass else "FAIL",
+        "max_diff": aj.max_diff if aj.max_diff is not None else -1,
+        "rel_err_pct": aj.rel_err_pct,
+        "pytorch_shape": [1, 8, 4096],
+        "detail": (f"QKV 프로젝션→RoPE→QKᵀ→마스크→Softmax→가중합→출력 프로젝션, GEMM {a_gemm}회·"
+                   f"커널 실행 {a_launch}회, 전체 {aj.n_compared or 0}개 원소 비교"),
+        "judgment": aj.reason + ("" if ac.passed else f" / 출력 프로젝션 전 실패: {ac.reason}"),
+        "stages": [{"target": "attn_dim4096_core", "module": targets["attn_dim4096_core"]["module"], "passed": ac.passed,
+                    "rel_err_pct": ac.rel_err_pct, "max_diff": ac.max_diff, "n_compared": ac.n_compared,
+                    "judgment": ac.reason}],
+        "criterion": {"family": aj.family, "rel_tol": aj.rel_tol, "ref_floor": aj.ref_floor},
+        "integrity": aj.integrity,
+        "test_data": _test_data("attn_dim4096"),
+        "elapsed_s": num(a_out, r"elapsed: ([\d.]+)s", float, 0) or a_elapsed,
+        "data_injected": False,
+        "exec_log": exec_lines(a_out),
+    }
+    checks = [block, attn]
     return {
         "profile": "sim_full",
         "profile_desc": "Llama-3.1 8B 실스케일 (dim=4096, RoPE+CausalMask)",
-        "all_passed": passed,
-        "pass_count": 1 if passed else 0,   # 실규모는 Full Decoder Layer 모듈 하나를 검증
-        "total": 1,
+        "all_passed": all(c["passed"] for c in checks),
+        "pass_count": sum(1 for c in checks if c["passed"]),
+        "total": len(checks),   # Full Decoder Layer, Attention 패턴
         "scale_info": scale_info,
-        "checks": [{
-            "module": "Full Decoder Layer (dim=4096)",
-            "fusion": "FULL_DECODER",
-            "e2e_bin": "pilot_golden_block_dim4096f",
-            "passed": passed,
-            "status": j.status,
-            "max_diff": scale_info["max_diff"],
-            "rel_err_pct": j.rel_err_pct,
-            "pytorch_shape": [1, 8, 4096],
-            "detail": (f"GEMM {scale_info['gemm_count']}회, RoPE+CausalMask, 전체 {j.n_compared or 0}개 원소 비교, "
-                       f"중간 출력 {len(stages)}곳 {'모두 통과' if stages_ok else '실패: ' + ', '.join(failed_stages)}"),
-            "judgment": j.reason + ("" if stages_ok else f" / 중간 출력 실패 {len(failed_stages)}곳: {', '.join(failed_stages)}"),
-            "stages": stages,
-            "criterion": {"family": j.family, "rel_tol": j.rel_tol, "ref_floor": j.ref_floor},
-            "integrity": j.integrity,
-            "test_data": _test_data("block_dim4096f"),
-            "elapsed_s": scale_info["elapsed_s"],
-            "data_injected": False,
-            "exec_log": "\n".join(l for l in output.splitlines() if l.startswith("RNGD_EXEC ")),
-        }],
-        "elapsed_s": scale_info["elapsed_s"],
+        "checks": checks,
+        "elapsed_s": round(scale_info["elapsed_s"] + attn["elapsed_s"], 2),
     }
 
 
@@ -261,6 +305,9 @@ def attach_exec_trace(level3: dict, rngd_ops: list[str] | None) -> None:
     if checks:
         level3["pass_count"] = sum(1 for c in checks if c.get("status") == "PASS")
         level3["all_passed"] = all(c.get("status") == "PASS" for c in checks)
+    if level3.get("profile") == "sim_full":
+        # 패턴별 NPU 검증 (성능지표 항목 4의 근거, v0.10.0)
+        level3["pattern_verification"] = exec_trace.pattern_verification(checks, rngd_ops)
 
 
 # ── 스냅샷 비교 (선택) ─────────────────────────────────────────────

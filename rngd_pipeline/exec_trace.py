@@ -44,9 +44,10 @@ PLACE_LABEL = {"npu": "NPU", "layout": "적재 시 배치", "cpu_fallback": "CPU
 # IR 속성은 ASCII로 출력되므로 사유는 짧은 코드로 붙이고, 설명은 FALLBACK_REASONS에 둔다.
 # 사유는 시뮬레이터나 vISA가 그 연산을 실행할 수 없다는 확인 결과여야 하며, 확인 시험은
 # kernels/src/probe_sim.rs에 둔다.
-CPU_FALLBACK_OPS: dict[str, str] = {
-    "rngd.reduce": "verify-kernel-not-ported",
-}
+# v0.10.0: Reduce를 NPU에서 실행하게 되어(행 단위 축소 커널) CPU 대체로 표시하는 연산이 없다.
+# v0.9.2까지는 rngd.reduce를 「시뮬레이터가 독립 Reduce를 처리하지 않음」으로 CPU 대체 표시했으나,
+# 2026-12-10 확인 시험에서 furiosa-opt 0.10 기능 시뮬레이터가 행 단위 합·최댓값을 실행함을 확인했다.
+CPU_FALLBACK_OPS: dict[str, str] = {}
 FALLBACK_REASONS: dict[str, str] = {
     "verify-kernel-not-ported": ("검증 커널이 아직 CPU에서 계산함. furiosa-opt 0.10 기능 시뮬레이터에서 "
                                  "행 단위 축소 실행을 확인했으며(2026-12-10) NPU로 옮기는 중"),
@@ -56,7 +57,10 @@ FALLBACK_REASONS: dict[str, str] = {
 
 # 실행 기록을 요구하는 커널 → 대조 범위 ("*" = 모든 연산, 그 밖에는 rngd.fusion 그룹 이름)
 # 커널을 IR 표시대로 실행하도록 바꾸면 여기에 넣는다. 넣은 커널은 기록이 없거나 어긋나면 Level 3 실패.
-EXEC_TRACE_REQUIRED: dict[str, str] = {}
+EXEC_TRACE_REQUIRED: dict[str, str] = {
+    "pilot_golden_block_dim4096f": "*",              # 실규모 Decoder Layer 전체 (v0.10.0)
+    "pilot_golden_attn_dim4096": "attention_0",      # 실규모 Attention 패턴 (v0.10.0)
+}
 
 
 @dataclass
@@ -220,3 +224,60 @@ def evaluate(bin_name: str, log: str, rngd_ops: list[str] | None) -> dict:
              (f"IR 표시와 실행 위치 불일치 {len(res.issues)}건: " + "; ".join(res.issues[:3])
               + (" 외" if len(res.issues) > 3 else ""))
     return {"required": required, "status": "ok" if res.ok else "fail", "reason": reason, "check": res.to_dict()}
+
+
+# 복합 패턴별 NPU 검증 근거 (v0.10.0): 성능지표 항목 4(패턴 단위 NPU 검증)를 설정값 대신 검증 결과에서 센다.
+# 패턴 하나가 「NPU 검증됨」이려면 (1) 그 패턴 그룹의 IR 연산이 모두 실행 기록과 IR 표시가 맞고 CPU에서 실행한
+# 연산이 없으며(CPU 대체 포함), (2) 패턴 출력을 기준값과 비교한 판정 대상이 모두 통과해야 한다.
+PATTERN_EVIDENCE: dict[str, dict] = {
+    "RMSNORM":   {"bin": "pilot_golden_block_dim4096f", "groups": ["rmsnorm_0", "rmsnorm_1"],
+                  "targets": ["block_dim4096f_normed1", "block_dim4096f_normed2"]},
+    "ATTENTION": {"bin": "pilot_golden_attn_dim4096", "groups": ["attention_0"],
+                  "targets": ["attn_dim4096", "attn_dim4096_core"]},
+    "SOFTMAX":   {"bin": "pilot_golden_block_dim4096f", "groups": ["softmax_0"], "targets": ["block_dim4096f_softmax"]},
+    "SILU":      {"bin": "pilot_golden_block_dim4096f", "groups": ["silu_0"], "targets": ["block_dim4096f_silu"]},
+    "RESIDUAL":  {"bin": "pilot_golden_block_dim4096f", "groups": ["residual_0", "residual_1"],
+                  "targets": ["block_dim4096f_h1", "block_dim4096f"]},
+    "FFN":       {"bin": "pilot_golden_block_dim4096f", "groups": ["ffn_0"], "targets": ["block_dim4096f_down"]},
+}
+
+
+def pattern_verification(checks: list[dict], rngd_ops: list[str] | None) -> dict:
+    """Level 3 결과(실행 위치 대조 포함)에서 패턴별 NPU 검증 여부를 정한다."""
+    ir = parse_ir_ops(rngd_ops or [])
+    passed: dict[str, bool] = {}
+    by_bin: dict[str, dict] = {}
+    for c in checks:
+        if c.get("target"):
+            passed[c["target"]] = bool(c.get("target_passed", c.get("passed")))   # 최종 출력 자체의 판정
+        for st in c.get("stages") or []:
+            passed[st["target"]] = bool(st.get("passed"))
+        by_bin[c.get("e2e_bin")] = c
+    out = {}
+    for name, ev in PATTERN_EVIDENCE.items():
+        c = by_bin.get(ev["bin"])
+        idxs = [o.idx for o in ir if any(g in o.fusion for g in ev["groups"])]
+        reasons = []
+        if c is None:
+            reasons.append(f"검증 커널 {ev['bin']} 결과 없음")
+        else:
+            et = c.get("exec_trace") or {}
+            rows = {r["idx"]: r for r in ((et.get("check") or {}).get("rows") or [])}
+            if et.get("status") != "ok":
+                reasons.append(f"실행 위치 대조 {et.get('status', '없음')}")
+            if not idxs:
+                reasons.append("IR에서 패턴 그룹을 찾지 못함")
+            missing = [i for i in idxs if i not in rows]
+            if missing:
+                reasons.append(f"실행 기록 범위 밖 연산 {missing[:5]}")
+            on_cpu = [i for i in idxs if i in rows and set(rows[i]["places"]) & {"cpu", "cpu_fallback"}]
+            if on_cpu:
+                reasons.append(f"CPU에서 실행한 연산 {on_cpu[:5]}")
+            failed = [t for t in ev["targets"] if not passed.get(t)]
+            if failed:
+                reasons.append(f"패턴 출력 판정 실패·없음: {', '.join(failed)}")
+        ok = not reasons
+        out[name] = {"verified": ok, "ops": len(idxs), "targets": ev["targets"], "kernel": ev["bin"],
+                     "reason": (f"연산 {len(idxs)}개 IR 표시대로 NPU 실행, 패턴 출력 {len(ev['targets'])}곳 통과" if ok
+                                else "; ".join(reasons))}
+    return {"patterns": out, "verified": sum(1 for v in out.values() if v["verified"]), "total": len(out)}
