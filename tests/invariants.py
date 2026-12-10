@@ -184,7 +184,7 @@ def main() -> int:
     from rngd_pipeline import exec_trace as et
     ir = [
         '%1 = "rngd.elementwise"(%0) {op = "pow2", rngd.fusion = "[rmsnorm_0]"} : (t) -> t',
-        '%2 = "rngd.reduce"(%1) {op = "sum", rngd.exec = "cpu_fallback", rngd.exec_reason = "시험용 사유", rngd.fusion = "[rmsnorm_0]"} : (t) -> t',
+        '%2 = "rngd.reduce"(%1) {op = "sum", rngd.exec = "cpu_fallback", rngd.exec_reason = "simulator-unsupported", rngd.fusion = "[rmsnorm_0]"} : (t) -> t',
         '%3 = "rngd.transpose"(%2) {perm = "[1, 0]", rngd.fusion = "[attention_0]"} : (t) -> t',
         '%4 = "rngd.batch_gemm"(%3, %3) {rngd.fusion = "[attention_0]"} : (t, t) -> t',
     ]
@@ -224,8 +224,9 @@ def main() -> int:
     check(et.evaluate("other_bin", "", ir)["status"] == "none", "필수가 아닌 커널의 기록 없음은 「기록 없음」으로 표시")
 
     CPU_FALLBACK_OPS = et.CPU_FALLBACK_OPS
-    check(isinstance(CPU_FALLBACK_OPS, dict) and all(isinstance(v, str) and len(v) >= 10 for v in CPU_FALLBACK_OPS.values()),
-          "CPU 대체 표시 연산마다 사유가 있음 (rngd.exec_reason)")
+    check(isinstance(CPU_FALLBACK_OPS, dict) and all(v in et.FALLBACK_REASONS for v in CPU_FALLBACK_OPS.values()),
+          "CPU 대체 표시 연산마다 사유 코드가 있고, 코드표에 설명이 있음 (rngd.exec_reason)")
+    check(all(re.fullmatch(r"[a-z0-9-]+", k) for k in et.FALLBACK_REASONS), "사유 코드는 IR에 그대로 찍히는 ASCII")
     cargo = (ROOT / "kernels" / "Cargo.toml").read_text(encoding="utf-8")
     for bin_name in et.EXEC_TRACE_REQUIRED:
         m = re.search(r'name = "' + re.escape(bin_name) + r'"\s*\npath = "([^"]+)"', cargo)

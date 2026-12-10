@@ -75,7 +75,7 @@ VERIFY_PROFILES = {
     "sim_full": {
         "desc": "Llama-3.1 8B 실스케일 (dim=4096, hidden=14336, RoPE+CausalMask)",
         "dim": 4096, "hidden": 14336, "n_heads": 32, "n_kv_heads": 8,
-        "head_dim": 128, "seq_len": 8, "rms_eps": 1e-5,
+        "head_dim": 128, "seq_len": 8, "rms_eps": 1e-5, "causal": True,
         "kernels": {
             "ffn":     None,
             "rmsnorm": None,
@@ -301,7 +301,7 @@ def run_full_verify(profile_name="sim_small"):
     model = LlamaDecoderLayer(
         profile["dim"], profile["hidden"], profile["n_heads"],
         profile["n_kv_heads"], profile["head_dim"],
-        profile["seq_len"], profile["rms_eps"],
+        profile["seq_len"], profile["rms_eps"], causal=profile.get("causal", False),
     )
     model.eval()
     x = torch.randn(1, profile["seq_len"], profile["dim"])

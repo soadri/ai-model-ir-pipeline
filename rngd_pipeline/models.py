@@ -36,7 +36,7 @@ def apply_rotary_pos_emb(q, k, cos, sin):
 
 class LlamaAttention(nn.Module):
     """Multi-Head Attention (GQA 지원, RoPE 포함)"""
-    def __init__(self, dim, n_heads, n_kv_heads, head_dim, seq_len=128, always_repeat_kv=False):
+    def __init__(self, dim, n_heads, n_kv_heads, head_dim, seq_len=128, always_repeat_kv=False, causal=False):
         super().__init__()
         # always_repeat_kv: n_rep=1이어도 repeat_interleave를 수행 (대시보드 기본 모델의 기존 IR 구성 유지용)
         self.always_repeat_kv = always_repeat_kv
@@ -50,6 +50,13 @@ class LlamaAttention(nn.Module):
         self.o_proj = nn.Linear(n_heads * head_dim, dim, bias=False)
         self.rotary_emb = LlamaRotaryEmbedding(head_dim, seq_len=seq_len)
         self.scale = head_dim ** -0.5
+        # 인과 마스크 (v0.10.0): 실제 Llama의 prefill처럼 뒤 토큰을 보지 않게 점수에 더하는 상수.
+        # −∞ 대신 f32 최솟값을 써서 IR 해석 실행(Level 2.5)에서도 inf 연산이 생기지 않게 한다.
+        # exp(최솟값 − 최댓값)은 f32에서 0이 되므로 결과는 −∞ 마스크와 같다.
+        self.causal = causal
+        if causal:
+            m = torch.full((seq_len, seq_len), torch.finfo(torch.float32).min).triu(1)
+            self.register_buffer("causal_mask", m)
 
     def forward(self, x):
         B, S, D = x.shape
@@ -62,6 +69,8 @@ class LlamaAttention(nn.Module):
             k = k.repeat_interleave(self.n_rep, dim=1)
             v = v.repeat_interleave(self.n_rep, dim=1)
         scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+        if self.causal:
+            scores = scores + self.causal_mask[:S, :S]
         attn = torch.softmax(scores, dim=-1)
         out = torch.matmul(attn, v)
         out = out.transpose(1, 2).contiguous().view(B, S, D)
@@ -94,10 +103,10 @@ class LlamaMLP(nn.Module):
 class LlamaDecoderLayer(nn.Module):
     """Llama-3.1 Decoder Layer (RMSNorm + Attention + FFN + Residual)"""
     def __init__(self, dim, hidden, n_heads, n_kv_heads, head_dim, seq_len=128, rms_eps=1e-5,
-                 always_repeat_kv=False):
+                 always_repeat_kv=False, causal=False):
         super().__init__()
         self.input_layernorm = LlamaRMSNorm(dim, rms_eps)
-        self.self_attn = LlamaAttention(dim, n_heads, n_kv_heads, head_dim, seq_len, always_repeat_kv)
+        self.self_attn = LlamaAttention(dim, n_heads, n_kv_heads, head_dim, seq_len, always_repeat_kv, causal)
         self.post_attention_layernorm = LlamaRMSNorm(dim, rms_eps)
         self.mlp = LlamaMLP(dim, hidden)
 
@@ -118,6 +127,7 @@ def create_model_from_profile(profile):
         head_dim=profile["head_dim"],
         seq_len=profile["seq_len"],
         rms_eps=profile.get("rms_eps", 1e-5),
+        causal=profile.get("causal", False),
     )
     model.eval()
     return model

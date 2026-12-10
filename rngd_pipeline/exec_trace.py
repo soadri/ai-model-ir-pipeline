@@ -40,11 +40,18 @@ PLACES = ("npu", "layout", "cpu_fallback", "cpu")
 LAYOUT_KINDS = {"transpose", "broadcast"}
 PLACE_LABEL = {"npu": "NPU", "layout": "적재 시 배치", "cpu_fallback": "CPU 대체", "cpu": "CPU(표시 없음)"}
 
-# CPU 대체로 표시하는 연산과 그 사유 (IR 변환 때 rngd.exec / rngd.exec_reason으로 붙음).
+# CPU 대체로 표시하는 연산과 그 사유 코드 (IR 변환 때 rngd.exec / rngd.exec_reason으로 붙음).
+# IR 속성은 ASCII로 출력되므로 사유는 짧은 코드로 붙이고, 설명은 FALLBACK_REASONS에 둔다.
 # 사유는 시뮬레이터나 vISA가 그 연산을 실행할 수 없다는 확인 결과여야 하며, 확인 시험은
 # kernels/src/probe_sim.rs에 둔다.
 CPU_FALLBACK_OPS: dict[str, str] = {
-    "rngd.reduce": "검증 커널이 아직 CPU에서 계산함. furiosa-opt 0.10 기능 시뮬레이터에서 행 단위 축소 실행 확인(2026-12-10), NPU 전환 진행 중",
+    "rngd.reduce": "verify-kernel-not-ported",
+}
+FALLBACK_REASONS: dict[str, str] = {
+    "verify-kernel-not-ported": ("검증 커널이 아직 CPU에서 계산함. furiosa-opt 0.10 기능 시뮬레이터에서 "
+                                 "행 단위 축소 실행을 확인했으며(2026-12-10) NPU로 옮기는 중"),
+    "simulator-unsupported": "연동 중인 시뮬레이터 버전이 이 연산을 실행하지 못함 (확인 시험: kernels/src/probe_sim.rs)",
+    "visa-unsupported": "vISA에 이 연산을 실행할 명령이 없음 (확인 시험: kernels/src/probe_sim.rs)",
 }
 
 # 실행 기록을 요구하는 커널 → 대조 범위 ("*" = 모든 연산, 그 밖에는 rngd.fusion 그룹 이름)

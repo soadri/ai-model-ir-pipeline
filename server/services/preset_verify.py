@@ -23,7 +23,9 @@ from server import storage
 SCALES = {
     "sim_small": dict(dim=16, hidden=8, n_heads=1, n_kv_heads=1, head_dim=16, seq=8),
     "sim_mid": dict(dim=64, hidden=128, n_heads=8, n_kv_heads=2, head_dim=8, seq=8),
-    "sim_full": dict(dim=4096, hidden=14336, n_heads=32, n_kv_heads=8, head_dim=128, seq=8),
+    # 실규모는 인과 마스크를 적용한다 (v0.10.0): 실규모 Level 3 커널·기준 데이터와 같은 계산을 IR로 변환하도록.
+    # 기본·중간 규모 커널과 기준 데이터는 마스크가 없으므로 그대로 둔다.
+    "sim_full": dict(dim=4096, hidden=14336, n_heads=32, n_kv_heads=8, head_dim=128, seq=8, causal=True),
 }
 DEFAULT_SCALE = "sim_small"
 
@@ -44,6 +46,24 @@ _SNAPSHOT_DIR = os.environ.get("RNGD_SNAPSHOT_DIR")
 
 def _scale(scale: str) -> dict:
     return SCALES.get(scale, SCALES[DEFAULT_SCALE])
+
+
+def build_base_model(scale: str = DEFAULT_SCALE):
+    """기본 모델과 예시 입력을 만든다 — Level 1-2, IR 미리보기, 실규모 기준 데이터 생성이 모두 이 함수를 쓴다.
+
+    seed 고정 (2차 자체 점검 F-05): 실행마다 가중치·입력이 같다. 순서(seed → 모델 → 입력)를 바꾸면
+    가중치·입력이 달라지므로, 바꾸면 실규모 기준 데이터를 다시 만들어야 한다(kernels/tools/gen_dim4096f_data.py).
+    기존 대시보드 기준 모델 구성 유지: seq 길이만큼의 RoPE 버퍼, n_rep=1이어도 KV 반복.
+    """
+    import torch
+    from rngd_pipeline.models import LlamaDecoderLayer
+    sd = _scale(scale)
+    torch.manual_seed(42)
+    model = LlamaDecoderLayer(sd["dim"], sd["hidden"], sd["n_heads"], sd["n_kv_heads"],
+                              sd["head_dim"], sd["seq"], always_repeat_kv=True, causal=sd.get("causal", False))
+    model.eval()
+    x = torch.randn(1, sd["seq"], sd["dim"])
+    return model, x
 
 
 def filter_dense_constants(ir_text: str) -> str:
@@ -75,20 +95,12 @@ def _marker_details(model, x) -> dict:
 
 def run_level12(scale: str = DEFAULT_SCALE) -> dict:
     """IR 변환 정합성 검증 (Level 1-2)"""
-    import torch
-    from rngd_pipeline.models import LlamaDecoderLayer
     from rngd_pipeline.verify_transform import verify_transform
 
     sd = _scale(scale)
-    # seed 고정 (2차 자체 점검 F-05): 실행마다 가중치·입력이 달라져 수치가 흔들리지 않게 함
-    torch.manual_seed(42)
-    # 기존 대시보드 기준 모델 구성 유지: seq 길이만큼의 RoPE 버퍼, n_rep=1이어도 KV 반복
-    model = LlamaDecoderLayer(sd["dim"], sd["hidden"], sd["n_heads"], sd["n_kv_heads"],
-                              sd["head_dim"], sd["seq"], always_repeat_kv=True)
-    model.eval()
-    x = torch.randn(1, sd["seq"], sd["dim"])
+    model, x = build_base_model(scale)
     model_name = (f"LlamaDecoderLayer(dim={sd['dim']}, hidden={sd['hidden']}, n_heads={sd['n_heads']}, "
-                  f"n_kv_heads={sd['n_kv_heads']}, GQA+RoPE)")
+                  f"n_kv_heads={sd['n_kv_heads']}, GQA+RoPE{'+CausalMask' if sd.get('causal') else ''})")
     result = verify_transform(model, x, model_name, expect=LEVEL12_EXPECT)
 
     return {
@@ -282,18 +294,12 @@ def _snapshot_comparison() -> dict | None:
 def _ir_detail(scale: str):
     """IR 미리보기, rngd.* 연산 목록, 마커 상세. 실패하면 (None, None)."""
     try:
-        import torch
         from torch_mlir.ir import Context, Module
         from rngd_pipeline.e2e_pipeline import insert_optimization_markers, mark_remaining, rewrite_to_rngd
-        from rngd_pipeline.models import LlamaDecoderLayer
 
-        torch.manual_seed(42)
         sd = _scale(scale)
-        # Level 1-2 검증(run_level12)과 같은 모델 구성: 화면에 보이는 IR이 검증한 IR과 같아야 함
-        model = LlamaDecoderLayer(sd["dim"], sd["hidden"], sd["n_heads"], sd["n_kv_heads"],
-                                  sd["head_dim"], sd["seq"], always_repeat_kv=True)
-        model.eval()
-        x = torch.randn(1, sd["seq"], sd["dim"])
+        # Level 1-2 검증(run_level12)과 같은 모델: 화면에 보이는 IR이 검증한 IR과 같아야 함
+        model, x = build_base_model(scale)
         compiled = _compile_linalg(model, x)
         print(f"[all_verify] IR compile done for scale={scale}, dim={sd['dim']}")
 
